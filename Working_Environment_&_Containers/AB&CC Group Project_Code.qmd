@@ -1,0 +1,565 @@
+---
+title: "AB&CC Group Project: Critical Roles of the Pentose Phosphate
+Pathway and GLN3 in Isobutanol-Specific
+Tolerance in Yeast"
+format: html
+editor: visual
+---
+
+# About this document
+
+This is the running record of our analysis. Every command we use lives here, with the reasoning next to it, so that the whole pipeline can be read from top to bottom and re-run by someone who was not in the room when we ran it.
+
+Two kinds of code appear:
+
+- **Bash chunks** are run on the **KCL CREATE HPC**, inside Singularity containers. They are set to `eval: false` so that rendering this document never tries to execute them locally. Instead, they should be copied into a terminal or an `sbatch` script.
+- **R chunks** are run **locally**, on the files we bring back from the HPC.
+
+# Background in brief
+
+Kuroda et al. screened the \~4,800-strain *Saccharomyces cerevisiae* deletion library for growth in isobutanol, and found two things: deleting pentose phosphate pathway genes (*GND1*, *ZWF1*) makes cells hypersensitive to every alcohol with four or more carbons, while deleting *GLN3* makes them specifically **more** tolerant of branched-chain alcohols. RNA-seq of the *gln3Δ* strain explained why: yeast produces isobutanol itself when degrading valine for nitrogen, so external isobutanol is misread as a nitrogen-starvation signal. The cell switches from growth to amino-acid scavenging and stops dividing. Remove Gln3p and the response cannot fire, tolerance rises and isobutanol production increases 4.9-fold.
+
+## What of this is reproducible
+
+Almost all of the paper is bench work. The genome-wide screen is plate-reader growth data that was never deposited as raw measurements, and the production experiments are high-performance liquid chromatography (HPLC). **Only the RNA-seq can be reproduced from public data**, and conveniently it is also the part that carries the paper's mechanistic claim.
+
+| Part of the paper | Reproducible? | Why |
+|------------------|------------------|-------------------------------------|
+| Deletion-library screen (Fig. 1–4) | No | Table S2 is the finished analysis, not raw data |
+| GO enrichment of screen hits (Table S5) | Partly | Gene lists are published, but GO itself has changed since 2019 |
+| **RNA-seq (Fig. 5, S6–S7, Tables S6–S7)** | **Yes** | Raw reads are public — this is our project |
+| Isobutanol production (Fig. 6) | No | HPLC measurements |
+
+: Our target is their headline number: **234 differentially expressed genes (153 down, 81 up)** between *gln3Δ* and wild type in 1.3% isobutanol.
+
+## The experimental design we are reproducing
+
+Eight libraries, four conditions, two biological replicates each:
+
+| Strain           | Isobutanol | Replicates |
+|------------------|------------|------------|
+| BY4741 wild type | 0%         | 2          |
+| BY4741 wild type | 1.3% (v/v) | 2          |
+| BY4741 *gln3Δ*   | 0%         | 2          |
+| BY4741 *gln3Δ*   | 1.3% (v/v) | 2          |
+
+: Illumina MiSeq, 75 bp paired-end. Accession **E-MTAB-8175**.
+
+The contrast that carries the mechanism is *gln3Δ* vs wild type, **both in isobutanol**.
+
+# Conventions and setup
+
+## The three places code runs
+
+Everything in this project happens in one of three places, and knowing which one we are in at any moment is the most useful HPC habit to build early.
+
+| Where | What it is | What belongs there |
+|-------------------|-------------------|------------------------------------|
+| **Our laptop** | Our own machine | RStudio, Quarto, final figures, Git |
+| **CREATE login node** | The shared machine one lands on after `ssh` | Making folders, editing scripts, submitting jobs, trivial file operations |
+| **CREATE compute node** | The worker machines, handed out by Slurm | Anything that uses real CPU, memory or time |
+
+We can always tell which CREATE machine we are on from the prompt, or by typing `hostname`:
+
+```{bash}
+#| eval: false
+k26121317@arc-hpc-login3:~$     # login node
+k26121317@erc-hpc-comp015:~$    # compute node (reached via srun)
+```
+
+Getting onto a compute node:
+
+```{bash}
+#| eval: false
+# interactive — you get a shell and watch output live
+srun -p msc_appbio --mem=8G --time=04:00:00 --pty bash -l
+
+# batch — Slurm runs the script later and writes output to a file
+sbatch -p msc_appbio --ntasks=2 myscript.sh
+```
+
+One line to remember: **if it takes more than a second or two, it belongs on a compute node.**
+
+Applied to this project:
+
+| Stage | Where | How |
+|------------------|------------------|------------------------------------|
+| Setup, folders, editing | Login node | Directly |
+| Container pulls | Compute node | `srun` |
+| Steps 1–5 (reads → counts) | Compute node | Singularity, `sbatch -p msc_appbio` |
+| Steps 6–10 (statistics, figures) | Laptop | R / Bioconductor |
+
+## General rules - working on CREATE
+
+**Two threads per job.** The `msc_appbio` partition is a small slice of the cluster shared by the whole class, and in the tutorials the module limit was `n = 2` unless the lecturer said otherwise. What we request from Slurm and what we tell the program must agree — ask for 2 and run `--runThreadN 16` and the program fights for cores it was never given.
+
+```{bash}
+#| eval: false
+sbatch -p msc_appbio --ntasks=2 ...   # what we ask Slurm for
+STAR --runThreadN 2 ...               # what we tell the program
+```
+
+**Never run analysis on the login node.** `ssh` drops us on a machine shared by everyone logged into CREATE; it is for editing files and submitting jobs, nothing heavier. Real work goes to a compute node, either interactively or as a batch job:
+
+```{bash}
+#| eval: false
+srun -p msc_appbio --mem=8G --time=04:00:00 --pty bash -l   # testing by hand
+sbatch -p msc_appbio --ntasks=2 myscript.sh                 # anything slow
+```
+
+We must use `srun` when we want to see output immediately, `sbatch` for anything long — it keeps running after one closes his/her laptop.
+
+**One sample per job, not a loop.** Submitting eight jobs lets Slurm run them in parallel on different nodes, so the set finishes in roughly the time of one sample rather than eight. If one fails we can re-run that one, and each job writes its own log.
+
+```{bash}
+#| eval: false
+for S in wt_0_rep1 wt_0_rep2 ... ; do sbatch align.sh $S ; done
+```
+
+**Record every version in `versions.md` as we go.** Our project is about whether a 2019 analysis can be reproduced, and the main reason it cannot is that the authors did not write enough down. Writing "we used TopHat and Cufflinks" with no versions repeats the mistake we are criticising. Log each container tag, tool version and assumed default the moment it works — not in January from memory.
+
+## Project directory
+
+Everything lives under one path so that no script ever needs editing when someone else runs it. All of the commands in this subsection run on the **login node** — they create directories and set variables, which costs nothing.
+
+### Connect and check where you are
+
+```{bash}
+#| eval: false
+# from your laptop
+ssh k26121317@hpc.create.kcl.ac.uk 
+# or 
+ssh Create # if you created a key named "Create" in Flavias' HPC lecture
+
+pwd        # /users/<k-number> — your home directory
+hostname   # arc-hpc-login3 — confirms you are on a login node
+```
+
+### Define the project path
+
+```{bash}
+#| eval: false
+BASE=/scratch/grp/msc_appbio/Group15Article6
+echo $BASE
+```
+
+Two deliberate choices here.
+
+**The folder is named `Group15Article6`**, not something generic, because another group in the class was given the same article. Our group number in the path removes any ambiguity about whose files are whose.
+
+**There is no `$USER` in the path.** This is the important one. If the path contained a username, each of us would get a separate tree, we would each download the same 16 FASTQ files and build the same index, and every script would resolve `$BASE` to the writer's own empty folder. Instead the path is **identical for all three of us**, so any script works unchanged for whoever runs it, and the data exists exactly once.
+
+Inputs are shared; outputs are kept separate so that nobody overwrites anybody:
+
+```         
+Group15Article6/
+├── raw/         shared — downloaded once
+├── ref/         shared — genome, GTF, index built once
+├── containers/  shared — one set of .sif images
+├── benchmark/   shared — Tables S6/S7, quarantined
+├── scripts/     shared — sbatch scripts, also in GitHub
+├── logs/        shared — Slurm output
+└── results/
+    ├── k26121317/     one folder per group member
+    ├── k2xxxxxxx/
+    └── k2yyyyyyy/
+```
+
+### Why `/scratch` and not the home directory
+
+The CREATE login banner states it plainly: **only files in `/rds` and `/users` are backed up**. Scratch is not.
+
+That is the trade-off. Home (`/users/<k-number>`) has a 50 GB quota and is backed up; the group scratch space (`/scratch/grp/msc_appbio`) has 10 TB and is not. Our FASTQs, BAMs and intermediate files will run to several GB, so they belong on scratch — but **scripts and this document live in the GitHub repository**, never only on scratch.
+
+Check what is available at any time with `quota -s`.
+
+## Create the folder structure
+
+```{bash}
+#| eval: false
+mkdir -p $BASE/{raw,ref,containers,results,logs,scripts,benchmark}
+mkdir -p $BASE/results/$USER
+ls $BASE
+```
+
+`-p` creates intermediate directories as needed and does not complain if they already exist, so the command is safe to re-run. The braces are **brace expansion**: the shell rewrites that single line into seven separate arguments before `mkdir` ever sees it.
+
+| Folder | Contents | Shared? |
+|-------------------|------------------------------------|-------------------|
+| `raw/` | FASTQ files, SDRF, `samples.tsv` — never modified after download | Shared |
+| `ref/` | Genome FASTA, GTF, Bowtie2 index, mask file | Shared |
+| `containers/` | The `.sif` images | Shared |
+| `benchmark/` | Tables S6 and S7, quarantined until the final comparison | Shared |
+| `scripts/` | sbatch scripts — these are also committed to GitHub | Shared |
+| `logs/` | Slurm `.out` and `.err` files | Shared |
+| `results/<k-number>/` | BAMs, FPKM tables, Cuffdiff output | One per person |
+
+### Set permissions
+
+```{bash}
+#| eval: false
+chmod -R 2770 $BASE
+ls -ld $BASE
+```
+
+Unix permissions have three digits for three audiences — **owner**, **group**, **everyone else** — and each digit adds read (4) + write (2) + execute (1):
+
+- `7` = 4+2+1 → read, write, enter
+- `0` = nothing at all
+
+So `770` means all our group can do everything, and nobody else on CREATE can even look. For a directory, "execute" means *permission to enter it*, which is why directories need the execute bit and plain data files do not.
+
+The leading **`2` is the setgid bit**, and in a shared folder it is essential: it makes every new file and subfolder inherit the directory's group rather than the creator's default group. Without it, files one of us creates can end up in a group the others are not in, and they get permission errors halfway through the pipeline.
+
+**What "group" means here**
+
+Our group is `msc_appbio`, which is the whole class, not just the three of us. So `770` keeps out every other module on CREATE, but our classmates can still read and write. That is the same assumption the module's own shared folders make, and nothing here is confidential — it is a published dataset. Restricting access to exactly the three people in our group would need ACLs, which is more trouble than this project warrants, and something we haven't covered.
+
+### Make the settings persistent
+
+```{bash}
+#| eval: false
+echo 'export BASE=/scratch/grp/msc_appbio/Group15Article6' >> ~/.bashrc
+echo 'export SINGULARITY_CACHEDIR=/scratch/users/$USER/.sing_cache' >> ~/.bashrc
+echo 'umask 002' >> ~/.bashrc
+
+source ~/.bashrc
+tail -3 ~/.bashrc                     # check what actually got written
+echo $BASE $SINGULARITY_CACHEDIR      # check both resolved
+
+mkdir -p $SINGULARITY_CACHEDIR        # the cache folder itself (see §3.5)
+```
+
+`~/.bashrc` runs every time a shell opens on CREATE, so `$BASE` is set automatically from now on. Note `>>` (append) rather than `>` (overwrite) — the latter would erase the file. Run it **once**; a second run only adds a duplicate line.
+
+The default umask on CREATE is `022`, which means every file you create comes out as `rw-r--r--` — readable by the group but **not writable**. So even inside a `2770` directory, a BAM file one of us produces could not be deleted or replaced by the others, and the pipeline stalls with permission errors that look mysterious.
+
+`umask 002` makes new files `rw-rw-r--`, which is what a shared project needs. Setgid on the directory fixes the *group*; umask fixes the *write bit*. Both are needed.
+
+# Containers
+
+## What a container actually is
+
+A container is a single file holding a complete miniature Linux filesystem: the tool, every library it depends on, and the interpreter it expects. When it runs, the program sees that filesystem instead of CREATE's own.
+
+That is the only reason this project is possible. TopHat needs **Python 2.7**, which reached end of life in 2020 and is not installed on CREATE. We cannot install it — we are not root — and the cluster's module system does not carry 2013-era software. A container sidesteps all of that by bringing its own Python with it.
+
+**Why Singularity rather than Docker.** Docker requires root privileges, which no shared cluster will grant. Singularity (now also called Apptainer) was built for this situation: it runs with our permissions and cannot be used to gain more. It reads Docker images anyway, which is why the pull commands below start with `docker://`.
+
+| Term | What it is | In this project |
+|-------------------|------------------------|------------------------------|
+| **Image** | The frozen, read-only file | `tophat.sif` in `$BASE/containers/` |
+| **Container** | A running instance of that image | What exists for the minutes an alignment takes |
+
+: One image, many containers: we run `tophat.sif` eight times for eight samples and the image file is never modified. That immutability is the strongest form of computational reproducibility available to us — and precisely what Kuroda et al. did not have. They recorded version numbers, which is better than nothing, but a version number tells you what was used, whereas an image lets you actually run it.
+
+::: callout-important
+### Singularity is not on the login nodes
+
+`singularity --version` on a login node returns **command not found**. It is installed on the compute nodes only, and needs no `module load`:
+
+``` bash
+srun -p msc_appbio --mem=4G --time=00:30:00 --pty bash -l
+singularity --version
+# singularity-ce version 4.5.1-1.el10_3
+```
+
+So every `singularity` command in this document — `pull`, `exec`, `shell` — runs on a compute node, reached either with `srun` interactively or inside an `sbatch` script. Only the environment variables in the next subsection are set on the login node.
+:::
+
+## The image cache, and why it is redirected
+
+`SINGULARITY_CACHEDIR` was already set in §3.4 along with `BASE` and `umask`, so there is nothing new to run here — this section explains **why** that line is there.
+
+### What a pull produces, and why there are two thingsA `pull` does three separate jobs:
+
+```         
+quay.io  ──►  compressed layers  ──►  stacked and converted  ──►  one .sif file
+              (land in the CACHE)        (assembled)              (what we use)
+```
+
+A Docker image is not one file: it is a **stack of layers**, each a compressed tar archive adding files on top of the last. The registry serves them as separate blobs identified by checksum. Singularity downloads those blobs into the **cache**, stacks them, and converts the result into a single `.sif` — a compressed, read-only SquashFS filesystem in one file.
+
+|   | Cache | `.sif` |
+|-------------------|------------------------|------------------------------|
+| What it is | Raw downloaded ingredients | The assembled, finished image |
+| Where | `/scratch/users/<k-number>/.sing_cache` | `$BASE/containers/*.sif` |
+| Shared with the group? | No — private working space | Yes |
+| Safe to delete? | **Yes, any time** | No, we would have to re-pull |
+| Grows over time? | Yes, indefinitely | No, fixed size |
+
+The cache is kept so that re-pulling a tag costs nothing, and because most BioContainers share the same conda base layers — pull seven images and the common layers download once rather than seven times.
+
+### Why move it
+
+By default the cache goes to `~/.singularity/cache`, **inside the 50 GB home quota, which in my case is already a third full**. Two problems: it is not small (each image is a few hundred MB to a couple of GB, and the cache also keeps a converted copy keyed by digest, so you briefly hold close to two copies of everything), and it is never cleaned automatically — it accumulates across every module for the rest of the year.
+
+Personal scratch (`/scratch/users/<k-number>`) has 200 GB and is currently empty, which is why the cache goes there. Not the shared project folder: the cache is private working space, while the `.sif` files are the shared artifacts and belong in `$BASE/containers`.
+
+Setting the variable on the login node is fine even though `singularity` itself is not installed there — it is only an environment variable, and `.bashrc` means it applies on the compute nodes too. What matters is that it is set **before** the first pull, not after.
+
+Useful afterwards:
+
+```{bash}
+#| eval: false
+echo $SINGULARITY_CACHEDIR          # confirm it is set
+singularity cache list -v           # what is cached, and how big   (compute node)
+singularity cache clean             # reclaim the space             (compute node)
+du -sh ~/.singularity 2>/dev/null   # how much went to home before we fixed this
+```
+
+If a pull later fails with "no space left on device" even after this, the other half of the problem is the temporary directory used during conversion: `export SINGULARITY_TMPDIR=/scratch/users/$USER/.sing_tmp`. Our images are small enough that it probably will not come up.
+
+### Why these seven images
+
+One image per tool, each covering a step of the authors' pipeline. The list is dictated by what Kuroda et al. used, with the single exception of the QC tools, which the paper never describes and which we add for documentation only.
+
+| Image | Tool does | Pipeline step |
+|-------------------|------------------------|------------------------------|
+| `fastqc.sif` | Per-library read quality reports | 1 (our addition) |
+| `multiqc.sif` | Merges those reports into one summary | 1 (our addition) |
+| `bowtie2.sif` | Bowtie2 on its own (see the caveat below) | 2 |
+| `tophat.sif` | Spliced alignment — **the authors' aligner** | 3 |
+| `samtools.sif` | Sorting and indexing BAM files | 4 |
+| `picard.sif` | Removing PCR duplicates, as the authors did | 4 |
+| `cufflinks.sif` | FPKM quantification **and** Cuffdiff testing | 5 and 6 |
+
+: Cufflinks and Cuffdiff ship in the same package, so one image covers two steps. Steps 7 to 10 (transformation, clustering, volcano plots, GO enrichment) need no containers at all — they run locally in R.
+
+### Step 1 — pull the images
+
+**Run on: a compute node, via `srun`.** Pulling downloads hundreds of megabytes and then unpacks and converts them, which is real work.
+
+::: callout-important
+## One of us does this, once
+
+These land in the **shared** `$BASE/containers`. If all three of us pull at the same time we get partial files colliding. One person pulls, tells the group, and nobody pulls again for the rest of the project — everything afterwards is `singularity exec` against these files.
+:::
+
+```{bash}
+#| eval: false
+srun -p msc_appbio --mem=8G --time=02:00:00 --pty bash -l
+
+cd $BASE/containers
+
+# QC (our addition)
+singularity pull fastqc.sif    docker://quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0
+singularity pull multiqc.sif   docker://quay.io/biocontainers/multiqc:1.21--pyhdfd78af_0
+
+# the authors' stack
+singularity pull bowtie2.sif   docker://quay.io/biocontainers/bowtie2:2.5.3--py39h6fed5c7_0
+singularity pull tophat.sif    docker://quay.io/biocontainers/tophat:2.1.1--py27_3
+singularity pull picard.sif    docker://quay.io/biocontainers/picard:3.1.1--hdfd78af_0
+singularity pull cufflinks.sif docker://quay.io/biocontainers/cufflinks:2.2.1--py36_2
+singularity pull samtools.sif  docker://quay.io/biocontainers/samtools:1.19--h50ea8bc_0
+
+ls -lh *.sif
+```
+
+Reading one of those lines: fetch the Docker image from quay.io, convert it, and write it here as a single `.sif`. The first argument is simply the filename we choose; the images land in whatever directory we are standing in, which is why the block starts with `cd $BASE/containers`.
+
+**The tag `2.1.1--py27_3`** has three parts: tool version `2.1.1`, built against `py27` (Python 2.7 — the part that matters for TopHat), build number `3`.
+
+**Result:** seven images, 1.4 GB in total, from 25 MB (samtools) to 547 MB (picard).
+
+### Step 2 — check that each tool actually runs
+
+**Run on: the same compute node, before exiting.** A successful pull only proves the file downloaded; whether the software inside executes is a separate question.
+
+```{bash}
+#| eval: false
+singularity exec $BASE/containers/tophat.sif    tophat2 --version
+singularity exec $BASE/containers/fastqc.sif    fastqc --version
+singularity exec $BASE/containers/multiqc.sif   multiqc --version
+singularity exec $BASE/containers/bowtie2.sif   bowtie2 --version | head -1
+singularity exec $BASE/containers/samtools.sif  samtools --version | head -1
+singularity exec $BASE/containers/cufflinks.sif cufflinks 2>&1 | head -2
+singularity exec $BASE/containers/picard.sif    picard MarkDuplicates --version
+```
+
+**Result — all seven ran:**
+
+| Tool                 | Reported   | Versus the paper                     |
+|----------------------|------------|--------------------------------------|
+| TopHat               | **v2.1.1** | closest obtainable to their 2.0.9    |
+| Cufflinks            | **v2.2.1** | **exact match**                      |
+| Picard               | 3.1.1      | they used 1.105 (syntax has changed) |
+| samtools             | 1.19       | not specified by them                |
+| Bowtie2 (standalone) | 2.5.3      | not specified by them                |
+| FastQC               | v0.12.1    | our addition                         |
+| MultiQC              | 1.21       | our addition                         |
+
+### Step 3 — check TopHat's dependencies
+
+This is the check that actually de-risks the project. `tophat2 --version` only proves the Python wrapper starts; TopHat does not align anything itself. At runtime it calls **Bowtie2** and **samtools**, and expects to find them on its own PATH. If they are missing, step 3 of the pipeline fails long after the version check passed.
+
+```{bash}
+#| eval: false
+singularity exec $BASE/containers/tophat.sif which bowtie2 samtools
+singularity exec $BASE/containers/tophat.sif bowtie2 --version | head -1
+singularity exec $BASE/containers/tophat.sif python --version 2>&1
+singularity exec $BASE/containers/tophat.sif tophat2 --help | head -5
+
+# `which samtools` finds nothing, because TopHat ships it under a versioned name
+singularity exec $BASE/containers/tophat.sif ls /usr/local/bin | grep -i sam
+```
+
+**Result — everything TopHat needs is present:**
+
+| Component | Found | Note |
+|-------------------|-------------------|------------------------------------|
+| Python | **2.7.15** | the dependency that made this step risky |
+| Bowtie2 | **2.2.5** | `/usr/local/bin/bowtie2` — **not** the 2.5.3 we pulled separately |
+| samtools | **0.1.18** | `/usr/local/bin/samtools_0.1.18`, TopHat's internal copy |
+| helper binaries | `sam_juncs` etc. | standard TopHat packaging |
+
+`tophat2 --help` also printed the full usage and option list, so the program is functional rather than merely present.
+
+## The noise in the output is not errors
+
+Three messages appear constantly and none of them indicates a problem:
+
+- `INFO: Mounting image with FUSE` — Singularity narrating how it set up the container.
+- `perl: warning: Setting locale failed` and Picard's `setlocale: LC_ALL` warning — the images have no `en_US.UTF-8` locale installed. Silence them with `export LC_ALL=C` if they are distracting.
+- `fusermount3: entry ... not found in /etc/mtab` — cleanup chatter as the container unmounts on exit.
+
+### What these checks change in the analysis
+
+Four concrete consequences, all of which feed into the methods section.
+
+**1. The faithful pipeline is viable. TopHat runs.** This was flagged in the planning figures as the single most likely point of failure, with HISAT2 as the fallback. It is no longer needed: we can reproduce the authors' aligner choice rather than substituting a modern one. The fallback stays documented but unused — and we only close the option fully once an alignment has actually completed, since `--help` is not proof of a successful run.
+
+**2. The genome index must be built with TopHat's own Bowtie2, not the standalone image.**
+
+```{bash}
+#| eval: false
+# correct: the 2.2.5 that TopHat will itself invoke
+singularity exec --bind $BASE $BASE/containers/tophat.sif \
+  bowtie2-build $BASE/ref/<genome>.fa $BASE/ref/R64
+```
+
+An index written by Bowtie2 2.5.3 may not be readable by 2.2.5, and a partial incompatibility would surface as a confusing failure deep inside TopHat rather than a clean error. Using one binary for both removes the question. There is a bonus: 2.2.5 dates from 2014–15, so it is *closer* to what the authors would have been running than a current Bowtie2 — this makes the replication more faithful, not less. `bowtie2.sif` is kept anyway, in case we later want a modern comparison.
+
+**3. We can now state the TopHat parameters instead of saying "defaults".** The paper gives none, so we had planned to record "defaults assumed". `--help` printed what those defaults actually are, which is far better:
+
+| Option                   | Default    | Comment                      |
+|--------------------------|------------|------------------------------|
+| `-r/--mate-inner-dist`   | 50         | their insert size is unknown |
+| `--mate-std-dev`         | 20         |                              |
+| `-N/--read-mismatches`   | 2          |                              |
+| `-i/--min-intron-length` | 50         |                              |
+| `-I/--max-intron-length` | **500000** | see below                    |
+| `-g/--max-multihits`     | 20         |                              |
+| `--segment-length`       | 25         | fine for 75 bp reads         |
+| `-p/--num-threads`       | 1          | we set 2 (module limit)      |
+
+: The maximum intron length is worth a sentence in the discussion. 500 kb is a mammalian default; the entire yeast genome is 12 Mb and almost all yeast introns are under 1 kb. Left at the default — which the authors almost certainly did — it permits biologically impossible junctions. It is a clean example of an unstated default that is wrong for the organism, and exactly the kind of thing that goes unrecorded when parameters are not published.
+
+**4. Picard needs modern syntax.** Picard 3.1.1 replaced the old `I=` / `O=` form with `--INPUT` / `--OUTPUT`. Functionally equivalent to the authors' 1.105 MarkDuplicates, but the command we write will not look like theirs, and that difference belongs in the methods.
+
+### Step 4 — record everything
+
+**Run on: login node.** This file goes into the GitHub repo and straight into the methods section.
+
+```{bash}
+#| eval: false
+cat > $BASE/versions.md << 'EOF'
+Container images pulled 2026-12-15, Singularity CE 4.5.1, CREATE compute node
+
+tophat     quay.io/biocontainers/tophat:2.1.1--py27_3          -> TopHat v2.1.1
+fastqc     quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0     -> FastQC v0.12.1
+multiqc    quay.io/biocontainers/multiqc:1.21--pyhdfd78af_0    -> 1.21
+bowtie2    quay.io/biocontainers/bowtie2:2.5.3--py39h6fed5c7_0 -> 2.5.3 (unused, see note)
+samtools   quay.io/biocontainers/samtools:1.19--h50ea8bc_0     -> 1.19
+cufflinks  quay.io/biocontainers/cufflinks:2.2.1--py36_2       -> v2.2.1
+picard     quay.io/biocontainers/picard:3.1.1--hdfd78af_0      -> 3.1.1
+
+Bundled inside tophat:2.1.1--py27_3:
+  python    2.7.15
+  bowtie2   2.2.5     <- index MUST be built with this, not the standalone 2.5.3
+  samtools  0.1.18    (/usr/local/bin/samtools_0.1.18, TopHat internal)
+
+TopHat defaults assumed (the paper states no parameters):
+  --mate-inner-dist 50, --mate-std-dev 20, --read-mismatches 2
+  --min-intron-length 50, --max-intron-length 500000
+  --max-multihits 20, --segment-length 25, --num-threads 2
+EOF
+```
+
+Note `>` rather than `>>` here: one `>` replaces the file, two `>>` append to it. Appending the same block twice is easy to do by accident.
+
+### Running a tool from a container
+
+Every pipeline step from here on is this one pattern with a different tool name in it, so it is worth reading once carefully:
+
+```{bash}
+#| eval: false
+singularity exec --bind $BASE $BASE/containers/fastqc.sif fastqc --version
+```
+
+| Part | What it does |
+|-------------------------|------------------------------------------------|
+| `singularity exec` | start the image, run one command inside it, exit |
+| `--bind $BASE` | make our project folder visible inside the container |
+| `$BASE/containers/fastqc.sif` | which image to start |
+| `fastqc --version` | the command, as it exists *inside* that image |
+
+The last row is the shift in thinking. `fastqc` is not installed on CREATE. It exists only inside `fastqc.sif`. We are not running FastQC with some container flags attached — we are starting a small Linux system that *has* FastQC, handing it one command, and letting it exit again.
+
+`exec` is the verb we use throughout, because our images hold several tools and we always need to name the one we want. Two others exist: `singularity shell image.sif` opens an interactive prompt inside the image, which is what we used for the TopHat dependency check and is useful only for looking around; `singularity run image.sif` executes whatever default command the image author set, which BioContainers images leave unhelpful. Neither belongs in a job script.
+
+One command makes the whole idea concrete:
+
+```{bash}
+#| eval: false
+python --version                                               # CREATE's own: Python 3
+singularity exec $BASE/containers/tophat.sif python --version   # inside TopHat: 2.7.15
+```
+
+Same command, two different answers, because the container brings its own software stack. That is the entire point of using them, and the reason TopHat runs here at all.
+
+::: callout-important
+## `--bind`, or: "the file is right there and the container cannot see it"
+
+A container can only see a few directories by default, and **`/scratch` is not one of them**. So this fails even though the file plainly exists:
+
+``` bash
+# fails: "could not open file"
+singularity exec $BASE/containers/fastqc.sif fastqc $BASE/raw/reads.fastq.gz
+
+# works
+singularity exec --bind $BASE $BASE/containers/fastqc.sif fastqc $BASE/raw/reads.fastq.gz
+```
+
+`--bind` maps a host directory into the container's view at the same path, so the long paths in our commands work unchanged once bound. Binding `$BASE` covers everything underneath it — `raw/`, `ref/`, `results/`, `logs/` — so one bind is enough. Several directories are comma-separated, as in the module tutorial: `--bind "$baseDirectory","$resultsDirectory"`.
+
+Rule of thumb: if a container claims a file does not exist and `ls` says otherwise, `--bind` is missing.
+
+Pass `--bind` explicitly rather than relying on where you happen to be standing. Singularity auto-mounts your home directory and your current working directory, so a command can work interactively from inside `$BASE` and then fail in an `sbatch` job that starts somewhere else.
+:::
+
+### Containers: checklist
+
+- [x] Seven images pulled into the shared `$BASE/containers` by one person
+- [x] All seven execute and report a version
+- [x] TopHat's Python 2.7.15, Bowtie2 2.2.5 and samtools 0.1.18 confirmed present
+- [x] Cufflinks version matches the paper exactly (2.2.1)
+- [x] Tags, bundled versions and assumed defaults written to `versions.md`
+- [ ] Index built with TopHat's own `bowtie2-build` (step 2 of the pipeline)
+- [ ] A real alignment completed — the only true test of TopHat
+
+### Everything in this section, by location
+
+| Command | Where | Why |
+|------------------------|------------------------|------------------------|
+| `ssh` | Laptop | Gets us onto CREATE |
+| `BASE=...`, `echo $BASE` | Login node | Just a variable |
+| `mkdir -p`, `chmod -R` | Login node | Instant, no CPU |
+| `echo >> ~/.bashrc` | Login node | Edits a config file |
+| `export SINGULARITY_CACHEDIR` | Login node | Must come before any pull |
+| `singularity pull` | **Compute node** (`srun`) | Downloads and converts — real work |
+| `singularity exec` (all checks) | **Compute node** | Singularity is not on login nodes |
+| FASTQ download | **Compute node** (`sbatch`) | Slow, and survives logging out |
+| Alignment and quantification | **Compute node** (`sbatch`) | Heavy |
+| Reading logs, `ls`, editing scripts | Login node | Trivial |
+| Quarto, R, figures, Git | Laptop | Not cluster work |
