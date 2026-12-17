@@ -1,0 +1,1355 @@
+---
+title: "AB&CC Group Project: Critical Roles of the Pentose Phosphate
+Pathway and GLN3 in Isobutanol-Specific
+Tolerance in Yeast"
+format: html
+editor: visual
+---
+
+# About this document
+
+This is the running record of our analysis. Every command we use lives here, with the reasoning next to it, so that the whole pipeline can be read from top to bottom and re-run by someone who was not in the room when we ran it.
+
+Two kinds of code appear:
+
+- **Bash chunks** are run on the **KCL CREATE HPC**, inside Singularity containers. They are set to `eval: false` so that rendering this document never tries to execute them locally. Instead, they should be copied into a terminal or an `sbatch` script.
+- **R chunks** are run **locally**, on the files we bring back from the HPC.
+
+# Background in brief
+
+Kuroda et al. screened the \~4,800-strain *Saccharomyces cerevisiae* deletion library for growth in isobutanol, and found two things: deleting pentose phosphate pathway genes (*GND1*, *ZWF1*) makes cells hypersensitive to every alcohol with four or more carbons, while deleting *GLN3* makes them specifically **more** tolerant of branched-chain alcohols. RNA-seq of the *gln3Δ* strain explained why: yeast produces isobutanol itself when degrading valine for nitrogen, so external isobutanol is misread as a nitrogen-starvation signal. The cell switches from growth to amino-acid scavenging and stops dividing. Remove Gln3p and the response cannot fire, tolerance rises and isobutanol production increases 4.9-fold.
+
+## What of this is reproducible
+
+Almost all of the paper is bench work. The genome-wide screen is plate-reader growth data that was never deposited as raw measurements, and the production experiments are high-performance liquid chromatography (HPLC). **Only the RNA-seq can be reproduced from public data**, and conveniently it is also the part that carries the paper's mechanistic claim.
+
+| Part of the paper | Reproducible? | Why |
+|-------------------|-------------------|------------------------------------|
+| Deletion-library screen (Fig. 1–4) | No | Table S2 is the finished analysis, not raw data |
+| GO enrichment of screen hits (Table S5) | Partly | Gene lists are published, but GO itself has changed since 2019 |
+| **RNA-seq (Fig. 5, S6–S7, Tables S6–S7)** | **Yes** | Raw reads are public — this is our project |
+| Isobutanol production (Fig. 6) | No | HPLC measurements |
+
+: Our target is their headline number: **234 differentially expressed genes (153 down, 81 up)** between *gln3Δ* and wild type in 1.3% isobutanol.
+
+## The experimental design we are reproducing
+
+Eight libraries, four conditions, two biological replicates each:
+
+| Strain           | Isobutanol | Replicates |
+|------------------|------------|------------|
+| BY4741 wild type | 0%         | 2          |
+| BY4741 wild type | 1.3% (v/v) | 2          |
+| BY4741 *gln3Δ*   | 0%         | 2          |
+| BY4741 *gln3Δ*   | 1.3% (v/v) | 2          |
+
+: Illumina MiSeq, 75 bp paired-end. Accession **E-MTAB-8175**.
+
+The contrast that carries the mechanism is *gln3Δ* vs wild type, **both in isobutanol**.
+
+# Downloading the raw reads
+
+This is the first section where we touch the paper's actual data. Everything before it was preparation.
+
+## Where the data lives, and why two websites are involved
+
+The paper deposited its sequencing data under accession **E-MTAB-8175**. Finding it means understanding a small division of labour between two EBI resources.
+
+| Resource | Holds | Our accession |
+|-------------------|-------------------|----------------------------------|
+| **ArrayExpress**, now served through **BioStudies** | The *description* of the experiment: which sample is which, how they were grown, what was done to them | `E-MTAB-8175` |
+| **ENA** (European Nucleotide Archive) | The *sequence files* themselves — the actual FASTQ reads | A separate `PRJEB`/`ERR` accession, cross-referenced from the above |
+
+So ArrayExpress tells us what the samples are, and ENA stores the reads. The two are linked: the ArrayExpress metadata contains the ENA download URLs, which is the route we will use. That's why we do not need to look up the ENA accession separately.
+
+## ArrayExpress moved
+
+ArrayExpress is now hosted inside BioStudies, so older URLs and tutorials we performed in class point at paths that may redirect or fail. If a link in this document does not resolve, we can try and search for the accession at <https://www.ebi.ac.uk/biostudies/arrayexpress> in a browser and take the current URL from there. The accession itself, `E-MTAB-8175`, has not changed and will not.
+
+## MAGE-TAB: the IDF and the SDRF
+
+Functional genomics experiments are described using a standard called **MAGE-TAB**. It is simply a pair of tab-separated text files, both openable in any text editor or spreadsheet. Nobody explains what they are, so here it is.
+
+### The IDF — Investigation Description Format
+
+**One file describing the study as a whole.** Title, authors, contact details, the publication it belongs to, the protocols used (growth, RNA extraction, library preparation, sequencing), the experimental factors under investigation, and a pointer to the SDRF.
+
+Think of it as the paper's methods section rendered as a two-column table: field name on the left, value on the right. It is read vertically, not as a spreadsheet.
+
+**What we use it for:** checking that the deposited protocols match what the paper says, and recovering details the paper compressed — the growth medium, the library kit, the sequencing configuration. It is useful context but nothing downstream depends on it.
+
+### The SDRF — Sample and Data Relationship Format
+
+**One row per data file, describing the path from a biological sample to a sequencing file.** This is a real spreadsheet: columns across, one row per assay.
+
+Reading left to right, a row walks through the experiment:
+
+```         
+Source Name  ->  Characteristics  ->  Protocols  ->  Extract  ->  Assay  ->  File
+(the culture)    (strain, dose)       (how)         (the RNA)    (the run)  (the FASTQ)
+```
+
+A simplified version of what a row looks like for us:
+
+| Column | Example value | What it means |
+|-------------------|-------------------|----------------------------------|
+| `Source Name` | `WT_isobutanol_1` | The biological sample |
+| `Characteristics[strain]` | `BY4741` or `BY4741 gln3`Δ | Which strain |
+| `Characteristics[compound]` | `isobutanol` | What was added |
+| `Factor Value[...]` | `1.3% (v/v)` or `0%` | **The experimental variable** — the thing being compared |
+| `Comment[ENA_RUN]` | `ERRnnnnnnn` | The sequencing run accession |
+| `Array Data File` | `..._R1.fastq.gz` | The file name |
+| `Comment[FASTQ_URI]` | `ftp://ftp.sra.ebi.ac.uk/...` | **Where to download it from** |
+
+::: callout-important
+## The SDRF is the most important file in this entire step
+
+It is the only authoritative statement of which FASTQ file belongs to which condition.
+
+It is tempting to skip it, look at the filenames, and assume that something called `WT_1.fastq.gz` is a wild-type replicate. Sometimes that works. When it does not, nothing warns us: the pipeline runs perfectly end to end and produces a confident, wrong answer, because two samples were swapped between groups. No quality metric catches it, no error appears, and the mistake is only visible if the biology comes out backwards — and we are not in a position to know what "backwards" looks like before we have the result.
+
+So the sample sheet is built **from the SDRF**, never from filenames, and two of us check it independently before anything is aligned.
+:::
+
+The two `Factor Value` columns are the ones that define our four groups. In this experiment they encode strain (wild type or *gln3*Δ) and isobutanol concentration (0% or 1.3%), giving the 2 × 2 design with two replicates each.
+
+## Step 1 — Fetch the IDF and SDRF
+
+**Run on: the login node.** Two text files totalling under 20 kB.
+
+```{bash}
+#| eval: false
+cd $BASE/raw
+
+wget --retry-connrefused --tries=20 --waitretry=10 -c \
+  https://www.ebi.ac.uk/biostudies/files/E-MTAB-8175/E-MTAB-8175.idf.txt
+
+wget --retry-connrefused --tries=20 --waitretry=10 -c \
+  https://www.ebi.ac.uk/biostudies/files/E-MTAB-8175/E-MTAB-8175.sdrf.txt
+
+ls -lh E-MTAB-8175.*
+```
+
+### Why those three flags are not optional
+
+The first attempt of wget failed, and the way it failed is worth recording because it will recur.
+
+EBI serves the *metadata* from `www.ebi.ac.uk` but stores the *files* on `ftp.ebi.ac.uk`. A request to the first is answered with a redirect to the second. When I first tried, the download connected to the first host fine and was then refused by the second:
+
+```         
+Location: https://ftp.ebi.ac.uk/.../E-MTAB-8175.idf.txt [following]
+Connecting to ftp.ebi.ac.uk|193.62.193.165|:443... failed: Connection refused.
+```
+
+The obvious reading is a firewall. It was not. Seven seconds later, the same command for the other file connected and downloaded normally, what it seems an apparent intermittently refused connection.
+
+That matters because of a `wget` default: **a refused connection is treated as fatal, not transient**, so `--tries` alone does nothing. The flag that changes this is `--retry-connrefused`. With it, the processed-data download below was refused twice and succeeded on the third attempt, about three seconds later.
+
+| Flag | Effect |
+|----------------------|-------------------------------------------------|
+| `--retry-connrefused` | Treat a refused connection as worth retrying. Without this the other two flags are useless here. |
+| `--tries=20`, `--waitretry=10` | How many attempts, and how long to back off between them |
+| `-c` | Resume a partial transfer instead of starting again |
+
+## A diagnosis we got wrong first time
+
+My initial theory was that login nodes are more restricted than compute nodes, since the first failure happened on a login node and the container pulls had worked from a compute node.
+
+The evidence does not support that. The failure recurred on the compute node, and later downloads succeeded from the login node. The variable is time, not which machine you are on. Worth recording as a small lesson: a failure that happens once looks like a rule, and the way to tell is to repeat it rather than theorise.
+
+It's also important to always confirm we downloaded a file rather than an error page. `wget` saves an HTML error under the filename we asked for without complaint:
+
+```{bash}
+#| eval: false
+file E-MTAB-8175.sdrf.txt      # expect: ASCII text
+wc -l E-MTAB-8175.sdrf.txt     # expect: 17
+head -3 E-MTAB-8175.idf.txt
+```
+
+**Result:** IDF 5.1 kB, SDRF 14 kB, both ASCII text. The SDRF has 17 lines: one header and sixteen data rows, which is two rows per library because each mate of a read pair gets its own row (remember, that's what happens with paired-end sequencing).
+
+The file dates read `Jan 16 2024`. That is EBI's own timestamp, not ours — `wget` preserves the remote modification time, which is useful provenance and worth keeping.
+
+## Step 2 — Read the IDF
+
+**Run on: the login node.**
+
+```{bash}
+#| eval: false
+cat E-MTAB-8175.idf.txt
+```
+
+This is where the project changed shape. The IDF's protocol description contains details the paper either compressed or omitted entirely.
+
+### What the deposit records about the experiment
+
+| Stage | What the IDF says |
+|---------------------|---------------------------------------------------|
+| Strains | BY4741 wild type and BY4741 *gln3*Δ |
+| Pre-culture | Liquid SC medium, 30 °C, 24 h |
+| Culture | Fresh liquid SC made in-house, with or without 1.3% (v/v) isobutanol, inoculated to a starting OD₆₀₀ of 0.1 |
+| Conditions | Screw-cap test tubes, 30 °C, 12 h, 240 rpm shaking |
+| Harvest | 3,000 × g, 5 min, room temperature |
+| RNA extraction | Isogen-LS (Nippon Gene, Tokyo) |
+| RNA quality | Agilent Bioanalyzer 2100, RNA 6000 Nano Kit |
+| Library prep | KAPA RNA HyperPrep Kit for Illumina Platforms |
+| Library check | Agilent Bioanalyzer 2100, High Sensitivity DNA Kit |
+| Sequencing | Illumina MiSeq, 75 bp paired-end |
+| Reference | *S. cerevisiae* S288C, version R64-1-1, from SGD |
+| Alignment | TopHat 2.0.9 |
+| Post-processing | PicardTools 1.105, to sort and remove PCR duplicates |
+| Quantification | Cufflinks 2.2.1, reported as FPKM |
+| Testing | Cuffdiff 2.2.1, two independent biological replicates |
+
+### The two sentences that change our pipeline
+
+Buried in that protocol description are two statements that appear nowhere in the paper's own methods:
+
+> To improve the robustness of the estimation of differential expression, the reads mapping to rRNA, tRNA, and non-coding RNA were excluded from the quantification.
+
+> To avoid infinite fold changes, a value of one was added to all the FPKM values.
+
+Both are explained in detail below, under *What the metadata changed*.
+
+### What the IDF also tells us by being empty
+
+Three fields were left blank, and the blanks are informative:
+
+- **`Quality Control Type` is empty.** No quality-control step was declared, which confirms our reading of the paper. Our addition of FastQC and MultiQC stands as an addition.
+- **`Normalization Type` is empty**, even though Cuffdiff certainly performed library normalisation. The scheme used is not recorded anywhere.
+- **`PubMed ID` and `Publication DOI` are both empty, and `Publication Status` still reads "submitted".** The deposit was made before the paper was accepted and never updated afterwards. The data record does not point at the publication it supports — a small, concrete example of how the links between a paper and its data decay.
+
+Dates worth recording: the experiment was performed on **2019-02-21** and released publicly on **2019-11-14**.
+
+## Step 3 — Read the SDRF
+
+**Run on: the login node.**
+
+First see what columns exist. The SDRF has 45 of them, many empty or administrative:
+
+```{bash}
+#| eval: false
+head -1 E-MTAB-8175.sdrf.txt | tr '\t' '\n' | nl
+```
+
+`tr` turns the tabs into newlines so each column name lands on its own line, and `nl` numbers them. The numbers are what we feed to `cut`.
+
+The ones that matter:
+
+| Column | Name | What it gives us |
+|------------------|---------------------------|---------------------------|
+| 1 | `Source Name` | The sample's own label |
+| 6 | `Characteristics[genotype]` | Wild type or *gln3* deletion |
+| 7 | `Characteristics[growth condition]` | With or without 1.3% isobutanol |
+| 27 | `Comment[NOMINAL_LENGTH]` | **Fragment length — the insert size** |
+| 28 | `Comment[NOMINAL_SDEV]` | Its standard deviation |
+| 36 | `Comment[ENA_RUN]` | The run accession |
+| 37 | `Comment[FASTQ_URI]` | **Where to download the file** |
+| 42, 43 | `Derived Array Data File` and its FTP link | **Processed data, if any was deposited** |
+| 44, 45 | `Factor Value[...]` | The experimental variables |
+
+Then look at them:
+
+```{bash}
+#| eval: false
+cut -f1,6,7,27,28,36,37 E-MTAB-8175.sdrf.txt | column -t -s $'\t' | less -S
+```
+
+`cut -f` selects columns; `column -t -s` aligns them for reading; `less -S` pages the result without wrapping long lines.
+
+### Why there are two rows per library
+
+Sixteen rows for eight libraries got me by surprise at the beggining, and the reason is worth understanding properly because it governs how every later step treats these files.
+
+**Paired-end sequencing, physically.** Library preparation chops the cDNA into fragments — for `ERR3450094` they averaged 516 bp. The sequencer cannot read a whole fragment; the MiSeq read 75 bases. So rather than read one end and discard the rest, it reads **75 bases from one end and then 75 bases from the other end of the same molecule**:
+
+```         
+    <---------------- one fragment, 516 bp ---------------->
+
+    [=== read 1 ===]..............................[=== read 2 ===]
+         75 bp          366 bp never sequenced         75 bp
+                       (the "inner distance")
+```
+
+Those two reads are called **mates**. They are not two reads that happen to land near each other — they are measurements of the two ends of a single physical molecule. Because they came from the same fragment, the aligner knows roughly how far apart they should map and which way round they should point, and that constraint lets it place a read confidently even when its own 75 bases are ambiguous.
+
+This is also exactly where the `inner_dist` column comes from: 516 − 75 − 75 = 366, the stretch in the middle that was never read. It is what TopHat's `--mate-inner-dist` expects.
+
+**Two reads, two files.** By convention every mate 1 goes into one file and every mate 2 into another:
+
+```         
+ERR3450094_1.fastq.gz     all the "read 1" mates
+ERR3450094_2.fastq.gz     all the "read 2" mates
+```
+
+The pairing is **positional**: the first record in `_1` is the partner of the first record in `_2`, and so on down the file. Nothing else links them.
+
+::: callout-important
+## Two rules that follow from positional pairing
+
+**The two files must contain exactly the same number of reads.** This is why the verification step below compares read counts between mates. A mismatch means one file is truncated and every pair after the break point is misaligned with its partner.
+
+**Never sort, filter or subsample one file without doing the identical thing to the other.** Breaking the order destroys the pairing silently — no error, no warning, just wrong answers.
+:::
+
+**So the SDRF has one row per file, not one per sample.** Eight libraries times two files is sixteen rows. Everything describing the biology is identical between the two rows of a pair — same strain, same isobutanol concentration, same growth protocol, same run accession, same fragment length. Only the file name and the download URL differ.
+
+All that can be confirmed directly. Rows 2 and 3 are the two mates of `gln3(0)_rep1`:
+
+```{bash}
+#| eval: false
+paste <(sed -n 2p E-MTAB-8175.sdrf.txt | tr '\t' '\n') \
+      <(sed -n 3p E-MTAB-8175.sdrf.txt | tr '\t' '\n') \
+  | nl | awk -F'\t' '$2 != $3'
+```
+
+That puts the two rows side by side one field per line, numbers them, and prints only the fields that differ. The result should be just the file-name and URI columns.
+
+This is also why the sample sheet below is built with `NR%2==0`: keeping every second row gives one row per library, and the discarded row holds nothing the kept one does not, apart from the mate-2 filename, which we reconstruct.
+
+**The sample map**
+
+| Run        | Source name         | Strain    | Isobutanol | Fragment (bp) | SD    |
+|------------|------------|------------|------------|------------|------------|
+| ERR3450094 | `gln3(0)_rep1`      | *gln3*Δ   | 0%         | 516           | 152.2 |
+| ERR3450095 | `gln3(0)_rep2`      | *gln3*Δ   | 0%         | 442           | 138.8 |
+| ERR3450096 | `gln3(i-BuOH)_rep1` | *gln3*Δ   | 1.3%       | 442           | 145.9 |
+| ERR3450097 | `gln3(i-BuOH)_rep2` | *gln3*Δ   | 1.3%       | 464           | 140.1 |
+| ERR3450098 | `WT(0)_rep1`        | wild type | 0%         | 486           | 131.2 |
+| ERR3450099 | `WT(0)_rep2`        | wild type | 0%         | 473           | 141.4 |
+| ERR3450100 | `WT(i-BuOH)_rep1`   | wild type | 1.3%       | 494           | 149.7 |
+| ERR3450101 | `WT(i-BuOH)_rep2`   | wild type | 1.3%       | 555           | 190.9 |
+
+: Eight libraries, consecutive run accessions, four clean pairs.
+
+Two confirmations worth running:
+
+```{bash}
+#| eval: false
+cut -f44,45 E-MTAB-8175.sdrf.txt | sort -u    # the experimental design
+cut -f42,43 E-MTAB-8175.sdrf.txt | sort -u    # is there processed data?
+```
+
+`sort -u` sorts and removes duplicates, so sixteen rows collapse to the distinct values.
+
+The first returned exactly four combinations — the 2 × 2 design confirmed from the deposit rather than from the paper. The second returned a filename, which is a finding in itself and is covered below.
+
+## What the metadata changed
+
+Four discoveries, each of which overturns something we had already written down, and we will have to modify in future steps / do different as initially planned.
+
+### 1. We must mask rRNA, tRNA and non-coding RNA
+
+**Previously planned:** no masking, because the paper does not mention it.
+
+**What the IDF says:** reads mapping to rRNA, tRNA and non-coding RNA were excluded from the quantification.
+
+Why this matters: a yeast cell's total RNA is overwhelmingly ribosomal — commonly 80 to 90 per cent of it. Library preparation tries to remove rRNA but never removes all of it, so a sizeable share of our sequenced reads will be ribosomal rather than from the genes we care about.
+
+That becomes a problem at the quantification step. FPKM scales each gene against the total size of its library, so if a large fraction of that total is rRNA, every real gene is being measured against a number driven mostly by something we are not interested in. Worse, rRNA depletion never works equally well in every sample, so the size of that distortion varies between libraries — and a difference caused by library preparation can look exactly like a difference caused by isobutanol.
+
+Excluding those reads removes the distortion. The authors did it, and we had planned not to.
+
+**What this will require later.** Cufflinks can be told to ignore particular features when it quantifies, using what it calls a mask: a short list of the regions to skip. Building that list means starting from our gene annotation and picking out everything labelled as ribosomal, transfer or non-coding RNA.
+
+That is straightforward in itself, but it has one consequence worth flagging now, because it constrains a decision we have not yet made:
+
+::: callout-important
+## This shapes where our annotation comes from
+
+To pick out the ribosomal and transfer RNA genes, the annotation file has to say which category each gene belongs to. Not every distributor records that the same way, and the one the paper used — SGD — organises it differently from the alternatives.
+
+There is a second complication. Different databases distribute the same yeast genome under the same assembly name, with identical sequence, but write the chromosome names differently: one uses `chrI`, `chrII`, `chrIII`, another just `I`, `II`, `III`. Taking the genome sequence from one source and the annotation from another produces an alignment that passes every quality check and then returns zero counts for every gene, because the annotation is describing chromosomes the alignment has never heard of. There is no error message.
+
+So two things have to be settled together when we reach the reference section: which source gives us the category labels we need, and making sure the genome sequence and the annotation come from that same source and release. We will work through the options then. For now it is enough to know that the masking requirement removes some of our freedom in choosing, and that mixing sources is the one thing we must not do.
+:::
+
+### 2. The insert sizes are known — and TopHat's defaults are badly wrong
+
+**Previously planned:** record "their true insert size is unknown and unrecoverable" and run at defaults.
+
+**What the SDRF says:** every library's fragment length and standard deviation, in columns 27 and 28.
+
+TopHat does not want the fragment length. It wants the gap *between* the two mates, which for 75 bp reads is the fragment length minus 150:
+
+```         
+mate-inner-dist = NOMINAL_LENGTH - (2 x 75)
+mate-std-dev    = NOMINAL_SDEV
+```
+
+| Run        | `--mate-inner-dist` | `--mate-std-dev` |
+|------------|---------------------|------------------|
+| ERR3450094 | 366                 | 152              |
+| ERR3450095 | 292                 | 139              |
+| ERR3450096 | 292                 | 146              |
+| ERR3450097 | 314                 | 140              |
+| ERR3450098 | 336                 | 131              |
+| ERR3450099 | 323                 | 141              |
+| ERR3450100 | 344                 | 150              |
+| ERR3450101 | 405                 | 191              |
+
+TopHat's own defaults are **50 and 20**. The real values are roughly 300 to 400, with a spread of 130 to 190. These numbers tell the aligner where to look for a read's partner and whether a pair counts as properly aligned, so the gap between the default and the truth is not trivial.
+
+### Did the authors use these values?
+
+We do not know, and it is worth being precise about why, because the temptation is to assume in either direction.
+
+**The values were almost certainly measured rather than guessed.** They differ from library to library, and the standard deviations carry a decimal place — 152.2, 138.8, 190.9. That is the signature of a measurement, not a design target. The IDF tells us where it came from: each library was validated on an Agilent Bioanalyzer 2100 with a High Sensitivity DNA Kit, an instrument that reports exactly this, a mean fragment size and a distribution around it. So the authors held these numbers before they aligned anything.
+
+**Whether they passed them to TopHat is unrecorded.** Measuring fragment sizes is a routine quality-control step, and `NOMINAL_LENGTH` is a standard field on the ENA submission form. Filling it in says the information existed; it does not say it was used.
+
+There is a reason for genuine doubt in both directions:
+
+| Suggests they used the real values | Suggests they ran at defaults |
+|------------------------------------|------------------------------------|
+| They measured them per library, so the data was in hand | The paper reports no parameters whatsoever — careful tuning is the kind of thing a methods section usually mentions |
+| TopHat's documentation tells users to set this from their library | The parameter is the *inner distance*, not the fragment length; the subtraction is a well-known source of confusion and is easy to skip |
+| A per-library measurement implies per-library attention | Using them means a different value for each of eight samples, which takes deliberate scripting; running all eight identically is simpler |
+
+So the honest statement is that **the information existed and its use was not recorded** — which is, in miniature, exactly the problem our project is about. The parameter is not unknowable because the measurement was lost; it is unknowable because the decision was never written down.
+
+::: callout-tip
+## Our decision: use the measured values, and flag it
+
+We will run the alignment with each library's **measured** inner distance and standard deviation, not TopHat's defaults.
+
+The reasoning is that the authors took the trouble to measure fragment sizes per library on a Bioanalyzer and to record them in the deposit, which makes it more likely than not that they also used them. It is a judgement, not a certainty, and we record it as a judgement.
+
+Because the fragment sizes differ between libraries, this can never be a single global setting. Our `samples.tsv` carries `inner_dist` and `inner_sd` per sample so that the alignment step reads the right value for each one.
+
+**If our results diverge from the paper, this is one of the first things to revisit.** Should our gene list differ appreciably from their 234, the insert-size setting is a documented candidate explanation, and the test is cheap: re-align one sample at TopHat's defaults and see whether the difference moves in the direction that would account for the gap.
+:::
+
+### 3. Fold changes were computed on FPKM + 1
+
+**Previously planned:** nothing. We did not know this existed.
+
+**What the IDF says:** a value of one was added to all FPKM values, to avoid infinite fold changes.
+
+The reasoning is arithmetic. A fold change is a ratio, and if a gene's expression is zero in one condition the ratio is infinite or undefined. Adding one to every value removes the zeros and makes every ratio finite. The cost is that it compresses fold changes, most strongly for weakly expressed genes.
+
+It is invisible in the paper. If we had not read the deposit, our fold changes would have differed systematically from theirs across every gene, for no reason we could have diagnosed.
+
+### 4. The authors deposited their processed results
+
+**Previously planned:** benchmark against Tables S6 and S7 only.
+
+**What the SDRF says:** column 43 points at `E-MTAB-8175.processed.1.zip`, containing `Summary_of_RNA-seq_analysis_of_duplicates.txt` — 1.6 MB of it, far more than a list of significant genes.
+
+```{bash}
+#| eval: false
+cd $BASE/benchmark
+wget --retry-connrefused --tries=20 --waitretry=10 -c \
+  https://ftp.ebi.ac.uk/pub/databases/microarray/data/experiment/MTAB/E-MTAB-8175/E-MTAB-8175.processed.1.zip
+
+unzip -l E-MTAB-8175.processed.1.zip     # list contents only
+```
+
+**Result:** 780 kB downloaded after two refused connections, containing one file of 1,671,691 bytes.
+
+::: callout-important
+## Quarantined, like Tables S6 and S7
+
+The file goes in `benchmark/` and stays unopened until our own pipeline has produced a gene list. Listing the archive's contents is fine. Reading the table is not.
+
+If we look at the target while building the pipeline, we will adjust parameters until the numbers agree without ever deciding to, and the exercise loses its value. The whole point is that our answer is reached independently.
+
+Its size suggests it holds per-gene values for all genes rather than only the significant ones, which would let us compare the *whole distribution* of our results against theirs, not just the 234 at the top. That is a much stronger comparison than Tables S6 and S7 alone allow.
+:::
+
+### Summary: before and after
+
+| Decision | Before reading the deposit | After |
+|-------------------|----------------------|-------------------------------|
+| Mask rRNA/tRNA/ncRNA | No — unmentioned in the paper | **Yes** — the IDF says they did |
+| Annotation source | Open | **Ensembl R64-1-1**, so biotypes are available for the mask |
+| Insert size | Unknown, unrecoverable | **Known per library** — in the SDRF |
+| TopHat defaults | Assumed, unexamined | **Quantifiably wrong** — 50 vs \~350 |
+| FPKM pseudocount | Unknown | **+1 added to all values** |
+| Benchmark | Tables S6 and S7 | **Plus the authors' processed output** |
+| Quality control | Not described | **Confirmed absent** — the field is blank |
+
+The broader point for the report: **the paper is not the complete record of the method.** Four pieces of information needed to reproduce this analysis were in the data deposit and not in the publication. Reading deposited metadata is not an administrative step before the real work; here it was quite useful for us to adjust / decide future steps in our project.
+
+## Step 4 — Build the sample sheet
+
+**Run on: the login node.**
+
+`samples.tsv` is our own file, derived from the SDRF, in the shape our scripts want. It looks like bookkeeping, but it is doing real work: it is the only place in the project where **the biology and the files are connected**. Everything after this step manipulates files; this table is what remembers what those files mean.
+
+### What each column is for
+
+| Column | Holds | Read by |
+|-------------------|-------------------|----------------------------------|
+| `sample_id` | Our own short label, e.g. `wt_13_r1` | Output folders, log filenames, plot labels — everything we read with our eyes |
+| `strain` | `WT` or `gln3` | The statistics, as an experimental factor |
+| `isobutanol` | `0` or `1.3` | The statistics, as the other factor |
+| `replicate` | `1` or `2` | Grouping, and spotting which replicate misbehaves |
+| `run` | `ERR3450094` | Provenance — the link back to the public archive |
+| `fastq_1`, `fastq_2` | The two mate files | Quality control, alignment |
+| `inner_dist`, `inner_sd` | TopHat's paired-end parameters | Alignment, one value per sample |
+
+: Three of those deserve more than a line.
+
+**`sample_id` is a naming convention, not decoration.** Every output in the project will be named after it — `results/<k-number>/wt_13_r1/accepted_hits.bam`, `logs/align_wt_13_r1.out`. Keeping it short, lowercase and free of spaces or brackets means it can be used in filenames and shell loops without quoting anything.
+
+**`strain` and `isobutanol` become the experimental design.** This is the genuinely analytical part rather than the administrative one. When we reach Cuffdiff we do not hand it eight files and ask what is different; we hand it two *groups* of files and ask what differs between them. Those groups are defined by these two columns, and later in R the same two columns become the design the statistics are built on. A sample sitting in the wrong row here is not a filing error, it is a different experiment — and nothing downstream will object.
+
+**`inner_dist` and `inner_sd` are in the sheet because they vary per sample.** Most pipelines can hard-code their parameters. This one cannot: each library has its own fragment size, so the alignment step has to look up the right value for each sample as it runs. Keeping them here means the alignment script reads them instead of containing eight special cases.
+
+### Generating it
+
+We generate the sheet rather than typing it. Sixteen rows, eight of which we keep, nine fields each, copied by eye from a very wide table — that is perhaps fifteen minutes of work and a real chance of one transposition, and a transposed row produces no error at any later stage.
+
+```{bash}
+#| eval: false
+cd $BASE/raw
+
+awk -F'\t' -v OFS='\t' '
+NR==1 {print "sample_id","strain","isobutanol","replicate","run",
+             "fastq_1","fastq_2","inner_dist","inner_sd"; next}
+NR%2==0 {
+  strain = ($6 ~ /gln3/) ? "gln3" : "WT"
+  iso    = ($7 ~ /with 1.3/) ? "1.3" : "0"
+  rep    = ($1 ~ /rep2/) ? 2 : 1
+  id     = tolower(strain) "_" (iso=="0" ? "0" : "13") "_r" rep
+  print id, strain, iso, rep, $36, $36"_1.fastq.gz", $36"_2.fastq.gz", $27-(2*75), int($28+0.5)
+}' E-MTAB-8175.sdrf.txt > samples.tsv
+```
+
+### Reading the awk
+
+`awk` reads a file one line at a time, splits each line into fields, and checks every line against a list of *condition, then action* rules. `$1` is the first field, `$6` the sixth, and `NR` is the number of the line currently being read.
+
+| Piece | What it does |
+|---------------------------|---------------------------------------------|
+| `-F'\t'` | Fields are separated by tabs on the way in |
+| `-v OFS='\t'` | Use tabs on the way out too. Without it, `print a, b` joins them with a space and we get a space-separated file pretending to be a TSV |
+| `NR==1 {...; next}` | On line 1, print our own header instead of the SDRF's. `next` means "stop here, go to the next line", which stops the header falling through to the rule below |
+| `NR%2==0` | `%` is the remainder after division, so this is true on even lines: 2, 4, 6 … 16. Line 1 is the header and the data rows come in mate pairs, so the even lines are the first mate of each library — eight of them |
+| `($6 ~ /gln3/) ? "gln3" : "WT"` | `~` means "matches this pattern"; `? :` is shorthand for *if, then, otherwise*. If column 6 contains `gln3` the strain is `gln3`, otherwise `WT` |
+| `tolower(strain) "_" ... "_r" rep` | awk joins strings by writing them next to each other, with no operator. This glues `gln3`, `_`, `13`, `_r`, `2` into `gln3_13_r2` |
+| `$27-(2*75)` | awk treats a field as a number when you do arithmetic on it. Fragment length minus twice the 75 bp read length gives the inner distance |
+| `int($28+0.5)` | `int()` truncates rather than rounds, so `int(190.9)` would give 190. Adding 0.5 first turns truncation into proper rounding |
+
+Matching on a fragment of the text (`gln3`) rather than the full string (`gln3 deletion`) is deliberate: it survives a trailing space or a slightly different wording. The same applies to `with 1.3` and `rep2`.
+
+Writing `2*75` rather than a bare `150` is also deliberate. The number is not arbitrary, it is twice the read length, and spelling it that way means the next reader does not have to work that out.
+
+### Check it before trusting it
+
+```{bash}
+#| eval: false
+column -t samples.tsv
+```
+
+`column -t` lines the fields up into columns so the sheet can be read at a glance. **Our result:**
+
+```         
+sample_id   strain  isobutanol  replicate  run         fastq_1                 fastq_2                 inner_dist  inner_sd
+gln3_0_r1   gln3    0           1          ERR3450094  ERR3450094_1.fastq.gz   ERR3450094_2.fastq.gz   366         152
+gln3_0_r2   gln3    0           2          ERR3450095  ERR3450095_1.fastq.gz   ERR3450095_2.fastq.gz   292         139
+gln3_13_r1  gln3    1.3         1          ERR3450096  ERR3450096_1.fastq.gz   ERR3450096_2.fastq.gz   292         146
+gln3_13_r2  gln3    1.3         2          ERR3450097  ERR3450097_1.fastq.gz   ERR3450097_2.fastq.gz   314         140
+wt_0_r1     WT      0           1          ERR3450098  ERR3450098_1.fastq.gz   ERR3450098_2.fastq.gz   336         131
+wt_0_r2     WT      0           2          ERR3450099  ERR3450099_1.fastq.gz   ERR3450099_2.fastq.gz   323         141
+wt_13_r1    WT      1.3         1          ERR3450100  ERR3450100_1.fastq.gz   ERR3450100_2.fastq.gz   344         150
+wt_13_r2    WT      1.3         2          ERR3450101  ERR3450101_1.fastq.gz   ERR3450101_2.fastq.gz   405         191
+```
+
+Read it against the sample map earlier in this section and the arithmetic should line up: `gln3_0_r1` is run ERR3450094, whose fragment length was 516, and 516 − 150 = 366. The `inner_sd` column is the measured standard deviation rounded to the nearest whole number — 152.2 becomes 152, 190.9 becomes 191.
+
+Then confirm the design is balanced:
+
+```{bash}
+#| eval: false
+cut -f2,3 samples.tsv | tail -n +2 | sort | uniq -c
+```
+
+This takes the strain and isobutanol columns, drops the header, sorts them so identical lines sit together, and `uniq -c` counts each distinct combination. **Our result:**
+
+```         
+      2 WT      0
+      2 WT      1.3
+      2 gln3    0
+      2 gln3    1.3
+```
+
+Four combinations, two samples in each. That is the 2 × 2 design with two biological replicates, confirmed from our own sheet rather than from the paper.
+
+::: callout-important
+## Two people check this table
+
+One person generates it; a second opens the SDRF independently and confirms every row against the sample map above. Then commit `samples.tsv` to the GitHub repository.
+
+Generating it rather than typing it also means it is reproducible: the rules are visible, it can be regenerated if the SDRF is ever revised, and it enters the repository as part of the method rather than as a file somebody made once.
+:::
+
+## Step 5 — Prepare the download list
+
+**Run on: the login node.**
+
+The URLs are in column 37, one per mate:
+
+```{bash}
+#| eval: false
+cut -f37 E-MTAB-8175.sdrf.txt | tail -n +2 > fastq_urls.txt
+wc -l fastq_urls.txt     # expect 16
+head -2 fastq_urls.txt
+```
+
+`tail -n +2` starts from line 2, dropping the header — without it `wget` would try to download a file called `Comment[FASTQ_URI]`.
+
+**Result:** 16 URLs, with the following form
+
+```         
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/004/ERR3450094/ERR3450094_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/004/ERR3450094/ERR3450094_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/005/ERR3450095/ERR3450095_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/005/ERR3450095/ERR3450095_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/006/ERR3450096/ERR3450096_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/006/ERR3450096/ERR3450096_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/007/ERR3450097/ERR3450097_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/007/ERR3450097/ERR3450097_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/008/ERR3450098/ERR3450098_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/008/ERR3450098/ERR3450098_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/009/ERR3450099/ERR3450099_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/009/ERR3450099/ERR3450099_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/000/ERR3450100/ERR3450100_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/000/ERR3450100/ERR3450100_2.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/001/ERR3450101/ERR3450101_1.fastq.gz
+ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR345/001/ERR3450101/ERR3450101_2.fastq.gz
+```
+
+They are `ftp://` addresses, which use a different protocol and port from the web and are more often blocked. EBI serves the same files over HTTPS, so we make a converted copy and keep the original exactly as deposited:
+
+```{bash}
+#| eval: false
+sed 's|^ftp://|https://|' fastq_urls.txt > fastq_urls_https.txt
+head -1 fastq_urls_https.txt
+```
+
+Test one file before committing to a job. `--spider` checks that a file exists and reports its size without downloading it:
+
+```{bash}
+#| eval: false
+wget --retry-connrefused --tries=5 --waitretry=5 --spider \
+  $(head -1 fastq_urls_https.txt)
+```
+
+**Our result:** the first attempt was refused and the second succeeded, which is the same intermittency seen earlier — this time on `ftp.sra.ebi.ac.uk` rather than `ftp.ebi.ac.uk`, confirming that the retry flags are needed for the read download too.
+
+```         
+Spider mode enabled. Check if remote file exists.
+Connecting to ftp.sra.ebi.ac.uk|193.62.193.165|:443... failed: Connection refused.
+Retrying.
+
+(try: 2) Connecting to ftp.sra.ebi.ac.uk|193.62.193.165|:443... connected.
+HTTP request sent, awaiting response... 200 OK
+Length: 127266181 (121M) [application/x-gzip]
+Remote file exists.
+```
+
+Three things are settled by those few lines. The `ftp://` to `https://` conversion works on this host as well. The file is really there, under the name our list says. And at **121 MB for one mate**, the sixteen files should come to somewhere around 2 GB — comfortably within our scratch allocation, and a useful figure for sanity-checking the download when it finishes.
+
+## Step 6 — Download the reads
+
+**Run on: a compute node, as a batch job.** Sixteen compressed FASTQ files, around 2 GB in total. This is the first step heavy enough to need the scheduler.
+
+### Interactive or batch?
+
+Everything so far has been typed at a prompt and answered immediately. A download of this size should not be: it takes tens of minutes, nobody needs to watch it, and if your laptop sleeps or your connection drops, an interactive job dies with it. A **batch job** is a script handed to Slurm, which runs it on a compute node whenever one is free and writes the output to a file. You can log out, close the laptop and come back later.
+
+### What a batch script is made of
+
+Three parts, in a fixed order.
+
+**1. The shebang.** The first line, naming the interpreter:
+
+```         
+#!/bin/bash
+```
+
+**2. The `#SBATCH` directives.** These look like comments — and to bash they are, since it ignores anything after `#`. But Slurm reads the file first and treats every `#SBATCH` line as a resource request. The same file is therefore both a valid shell script and a job specification.
+
+Two rules about them. They must come **before any real command**: the moment Slurm meets a line of actual code it stops looking for directives, and anything after that is silently ignored. And they **cannot contain shell variables**, because bash has not run yet — which is why the log paths below are written out in full rather than using `BASE`.
+
+**3. The body.** Ordinary bash, from there on.
+
+### Writing the script
+
+```{bash}
+#| eval: false
+
+# the URL list must be where the script expects it
+ls $BASE/raw/fastq_urls_https.txt
+
+nano -w $BASE/scripts/download_fastq.sh
+```
+
+`nano -w` turns off line wrapping. Without it, older versions of nano can insert a real line break into a long command, which silently breaks the script. The `wget` line is long, so it is worth the habit.
+
+Type or paste the following:
+
+```         
+#!/bin/bash
+#SBATCH -p msc_appbio
+#SBATCH --ntasks=2
+#SBATCH --mem=4G
+#SBATCH --time=08:00:00
+#SBATCH -J dl_fastq
+#SBATCH -o /scratch/grp/msc_appbio/Group15Article6/logs/download_%j.out
+#SBATCH -e /scratch/grp/msc_appbio/Group15Article6/logs/download_%j.err
+
+BASE=/scratch/grp/msc_appbio/Group15Article6
+cd $BASE/raw
+
+wget --retry-connrefused --tries=20 --waitretry=10 -c -i fastq_urls_https.txt
+
+echo "Finished at $(date)"
+ls -lh $BASE/raw/*.fastq.gz | wc -l
+```
+
+When pasting, the `wget` line will appear to wrap onto two lines. That is nano displaying it, not an actual line break. Do not press Enter to tidy it up.
+
+Save with `Ctrl+O`, confirm the filename with `Enter`, exit with `Ctrl+X`.
+
+### What each directive asks for
+
+| Directive | Meaning | Why this value |
+|-------------------|-------------------|----------------------------------|
+| `-p msc_appbio` | Which partition (queue) | The slice of the cluster reserved for this module |
+| `--ntasks=2` | How many cores | The module limit |
+| `--mem=4G` | Memory ceiling | A download needs almost none; 4 GB is generous |
+| `--time=08:00:00` | Maximum wall-clock time | Around 2 GB over an unreliable connection, with retries |
+| `-J dl_fastq` | A readable job name | So `squeue` shows something meaningful |
+| `-o` | Where normal output goes | `%j` is replaced by the job number |
+| `-e` | Where error output goes | Keeping the two apart makes real failures easy to find |
+
+### Two things in the body worth explaining
+
+**`BASE` is defined again**, even though it is already in `~/.bashrc`. The job runs in a fresh non-login shell on a different machine, and `.bashrc` is not reliably read there. Anything the script needs, the script should set. The same goes for `cd` — never assume the job starts in the directory you submitted from.
+
+**The last two lines write a summary into the log.** A timestamp and a count of the FASTQ files present when the job ended. Coming back hours later, those two lines tell you whether all sixteen arrived without running anything.
+
+## The downloaded files and the log are different things
+
+A common confusion. The **FASTQ files** land in `raw/`, because the script does `cd $BASE/raw` before running `wget`. The **text wget prints** — "connected", "200 OK", progress bars, "saved" — goes to the files named by `-o` and `-e`.
+
+When I ran `wget` by hand earlier, that commentary scrolled past on your screen. In a batch job there is no screen, so it has to be written somewhere.
+
+One oddity to expect: **wget sends almost all of its output to stderr, including ordinary progress.** So `download_<jobid>.out` will be nearly empty and `download_<jobid>.err` will hold everything. That is normal and not a sign of failure.
+
+### Check and submit
+
+```{bash}
+#| eval: false
+cat $BASE/scripts/download_fastq.sh       # did it come out intact?
+
+sbatch $BASE/scripts/download_fastq.sh
+```
+
+Note that `sbatch` is **not part of the script**. The script is a file sitting in `scripts/`; `sbatch` is the command that hands it to Slurm. Write the file once and may submit it several times — if a job dies halfway, resubmitting the same unchanged script lets `wget -c` resume from where it stopped.
+
+`sbatch` prints the job number. I will keep it; it appears in the log filenames and is how we can refer to the job.
+
+### Watching it run
+
+```{bash}
+#| eval: false
+squeue --me
+```
+
+**Our result:**
+
+```         
+JOBID    PARTITION   NAME      USER      ST  TIME  NODES  NODELIST(REASON)
+39340797 msc_appbi   dl_fastq  k2612131  R   2:35  1      arc-hpc-comp258
+```
+
+`ST` is the state: `PD` means pending, waiting for a free node; `R` means running. `TIME` is how long it has been running, not how long is left. An empty list means the job has finished, successfully or otherwise.
+
+To follow the output as it is written:
+
+```{bash}
+#| eval: false
+tail -f $BASE/logs/download_39340797.err
+```
+
+**Our result, mid-run:**
+
+```         
+84200K .........                              100%  471M=3.0s
+
+2026-12-16 13:45:59 (27.8 MB/s) - 'ERR3450095_1.fastq.gz' saved [86261962/86261962]
+
+--2026-12-16 13:45:59--  .../ERR3450095/ERR3450095_2.fastq.gz
+Reusing existing connection to ftp.sra.ebi.ac.uk:443.
+HTTP request sent, awaiting response... 200 OK
+Length: 103306304 (99M) [application/x-gzip]
+Saving to: 'ERR3450095_2.fastq.gz'
+
+     0K .........  0%  25.2K 66m47s
+    50K .........  0%  48.9K 50m33s
+   100K .........  0%  26.3K 54m56s
+```
+
+Reading that:
+
+- Each row is 50 kB of data. The number on the left is the running total.
+- The percentage is progress through the current file, not through all sixteen.
+- The next figure is the **instantaneous** rate, and the last is wget's estimate of time remaining **for that file**.
+- `Reusing existing connection` means wget kept the HTTPS session open from the previous file rather than negotiating a new one. Efficient, and a sign things are going well.
+
+Files download one after another, not in parallel, so the log reads as a clean sequence: a `saved` line, then the next URL, then a new progress block.
+
+`Ctrl+C` stops watching the log. It does **not** stop the job. To actually stop it:
+
+```{bash}
+#| eval: false
+scancel 39340797
+```
+
+### When it finishes
+
+```{bash}
+#| eval: false
+ls -lh $BASE/raw/*.fastq.gz | wc -l     # expect 16
+du -sh $BASE/raw                         # expect roughly 2 GB
+tail -3 $BASE/logs/download_39340797.out # our timestamp and file count
+
+sacct -j 39340797 --format=JobID,JobName,State,Elapsed,MaxRSS
+```
+
+`sacct` reports how the job ended, how long it took and how much memory it actually used. `State` should read `COMPLETED`.
+
+If it reads `TIMEOUT`, eight hours were not enough: resubmit the same script and `-c` resumes from where it stopped rather than starting again. If it reads `FAILED`, read the `.err` file from the bottom up — the real error is usually the last few lines, under a great deal of progress output.
+
+**Our result:**
+
+```         
+FINISHED --2026-12-16 14:42:25--
+Total wall clock time: 58m 14s
+Downloaded: 16 files, 1.4G in 53m 21s (460 KB/s)
+```
+
+Sixteen files, 1.4 GB, just under an hour. `du -sh` reports 1.5 G because it counts whole disk blocks and also includes the SDRF, IDF, `samples.tsv` and the URL lists sitting in the same folder.
+
+The two `echo` lines at the end of the script landed in the `.out` file as intended:
+
+```         
+Finished at Wed Dec 16 14:42:25 GMT 2026
+16
+```
+
+## Step 7 — Verify
+
+Three checks, answering three different questions. All three exist because **every way this can go wrong is silent**: nothing downstream raises an error, the analysis simply produces a slightly wrong answer with no indication that anything is amiss.
+
+| Check | Question it answers | What it catches |
+|-------------------|-------------------|----------------------------------|
+| `gzip -t` | Is the file complete? | Truncated transfers, interrupted connections, a full disk |
+| Read counts | Are the mates consistent? | A file cut short, and therefore mispaired reads |
+| MD5 | Is it the *right* file? | Silent corruption, a badly resumed download, a wrong file |
+
+### Check 1 — Integrity
+
+A gzip archive ends with a footer holding a checksum and the expected uncompressed size. `-t` decompresses the whole file and confirms the footer agrees.
+
+```{bash}
+#| eval: false
+cd $BASE/raw
+for f in *.fastq.gz; do gzip -t "$f" && echo "OK   $f" || echo "FAIL $f"; done
+```
+
+`&&` runs the next command only if the previous one succeeded, `||` only if it failed, so each file prints exactly one line.
+
+**Our result: all sixteen OK.**
+
+Why this matters: a truncated `.fastq.gz` still decompresses *partially*. You get a perfectly valid stream of reads up to the break point. The alignment then runs, reports perhaps 78% instead of 92%, and two days disappear into blaming TopHat parameters.
+
+### Check 2 — Read counts, and mates matching
+
+```{bash}
+#| eval: false
+for f in *.fastq.gz; do echo -n "$f  "; echo $(( $(zcat "$f" | wc -l) / 4 )); done
+```
+
+`zcat` decompresses to standard output without writing a file, `wc -l` counts lines, and four lines per FASTQ record means lines divided by four is the read count.
+
+**Our result — every pair matches exactly:**
+
+| Run        | Sample       | Read pairs |
+|------------|--------------|------------|
+| ERR3450094 | `gln3_0_r1`  | 3,113,174  |
+| ERR3450095 | `gln3_0_r2`  | 2,134,062  |
+| ERR3450096 | `gln3_13_r1` | 1,326,663  |
+| ERR3450097 | `gln3_13_r2` | 3,719,279  |
+| ERR3450098 | `wt_0_r1`    | 1,408,529  |
+| ERR3450099 | `wt_0_r2`    | 2,485,218  |
+| ERR3450100 | `wt_13_r1`   | 1,709,278  |
+| ERR3450101 | `wt_13_r2`   | 1,588,749  |
+
+: **Total 17,484,952 read pairs**, or just under 35 million reads. These are the first real numbers of the project and they belong in the methods — they are also the denominator for every alignment rate we report later.
+
+The matching is the important half of this check. The pairing between mates is **positional**: record 1 in `_1` partners record 1 in `_2`, and nothing else links them. If one file were short by a thousand reads, every pair from that point on would be wrong — not missing, but *mislabelled*, with one fragment's read matched to another fragment's partner. The aligner would then try to place pairs that were never pairs.
+
+::: callout-important
+## Sequencing depth is uneven, and that is worth recording
+
+The counts range from 1.33 million pairs to 3.72 million — a factor of 2.8 between the shallowest and deepest library. Two patterns inside that are worth noting.
+
+**Within a condition.** The two *gln3*Δ replicates in isobutanol are 1,326,663 and 3,719,279 pairs. Two biological replicates of the same condition, one with nearly three times the data of the other. With only two replicates, the dispersion estimate for that group rests entirely on a pair whose members carry very different precision — and that group supplies half of our key contrast.
+
+**Between strains.** Summed by strain, the *gln3*Δ libraries hold about 10.3 million pairs against 7.2 million for wild type. The deeper group is systematically the mutant, which is one side of the comparison the paper's conclusion rests on.
+
+Normalisation will handle the *scale* of these differences: FPKM divides by library size, so expression values remain comparable. What it cannot fix is *precision*. A gene measured in 1.3 million pairs is estimated less certainly than the same gene measured in 3.7 million, and the effect falls hardest on weakly expressed genes, which are exactly where marginal calls are made.
+
+This does not invalidate anything. It is a real feature of the data, it was unavoidable for us since we did not generate it, and it gives a concrete, quantified addition to the "two replicates is thin" limitation — one that comes from the data rather than from general principle.
+:::
+
+A side observation from the file sizes: in every pair, `_2` is 17 to 20 per cent larger than `_1`, despite holding an identical number of reads. Read 2 is sequenced later in the run and most probably carries lower base-quality scores, and noisier quality strings compress less efficiently. A pair where `_2` were *smaller* would be the odd one.
+
+### Check 3 — Checksums against ENA
+
+`gzip -t` proves the file is **a** valid, complete archive; it cannot tell you whether it is the archive you wanted. Only a checksum compares our bytes against an external authority.
+
+The SDRF carries no MD5 column, so we fetch them from the ENA portal API, using the secondary accession recorded in the IDF:
+
+```{bash}
+#| eval: false
+curl -s "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=ERP116462&result=read_run&fields=run_accession,fastq_md5,fastq_bytes&format=tsv"
+
+md5sum *.fastq.gz
+```
+
+ENA returns both mates' checksums on one line, separated by a semicolon, in the order `_1` then `_2`:
+
+```         
+run_accession  fastq_md5                                                           fastq_bytes
+ERR3450094     584086682d4649fc6bb87dc506446d1d;4b61eb8631b7fa99d12f651ea60ef789    127266181;153525101
+ERR3450095     cfc439e09e9319e00bd4ec47db60c2da;49c9b279d25e3949ad916028ea1a710a    86261962;103306304
+...
+```
+
+**Our result: all sixteen match**, and the `fastq_bytes` values match our file sizes as well — `ERR3450094_1` is 127,266,181 bytes both at ENA and on disk, the same figure `--spider` reported before we downloaded anything.
+
+### What passing all three means
+
+The three checks form a hierarchy: **is the file intact**, then **is it internally consistent with its partner**, then **is it identical to what the archive published**.
+
+Passing all three means we can stop thinking about the data and start thinking about the analysis. Everything from here assumes the reads are correct, and that assumption is only free because it has been tested once.
+
+## Step 8 — Protect the raw data
+
+**Run on: the login node.**
+
+```{bash}
+#| eval: false
+chmod -R a-w $BASE/raw
+ls -l $BASE/raw | head
+```
+
+### What `a-w` actually does
+
+It removes **only** the write bit. Read is untouched.
+
+| Symbol | Meaning                                          |
+|--------|--------------------------------------------------|
+| `a`    | all three audiences — user, group, other         |
+| `-`    | remove                                           |
+| `w`    | the write permission                             |
+| `-R`   | recursively: the folder and everything inside it |
+
+: So each file changes from
+
+```         
+-rw-rw----+  ERR3450094_1.fastq.gz     owner: read+write, group: read+write
+```
+
+to
+
+```         
+-r--r-----+  ERR3450094_1.fastq.gz     owner: read, group: read
+```
+
+Reading is completely unaffected, which is the whole point: TopHat, FastQC and everything else still open these files normally. What becomes impossible is *changing* them.
+
+### What it does to the directory itself
+
+`-R` applies to `raw/` as well as to its contents, and on a directory the write bit means "may create or delete entries here". So after this, no new file can be added to `raw/` and no existing one removed — even though the files inside are individually untouched.
+
+That is deliberate, and it is half the protection: a file can neither be overwritten nor deleted and replaced.
+
+The execute bit is not touched, and on a directory execute means "may enter", so `cd` and `ls` continue to work normally.
+
+### Why bother
+
+Raw data is never modified. Everything downstream can be regenerated from it, but a FASTQ corrupted by a mistyped redirect means re-downloading — an hour, as we now know — and if the corruption goes unnoticed it quietly invalidates everything built on top.
+
+## Downloading: checklist
+
+- [x] IDF and SDRF downloaded and confirmed to be real text files
+- [x] Retry behaviour understood and `--retry-connrefused` adopted as standard
+- [x] IDF read; protocol details and the two undocumented steps recorded
+- [x] SDRF columns identified and the sample map built
+- [x] Eight libraries confirmed, two rows each
+- [x] Insert sizes extracted and converted to TopHat's parameters
+- [x] Processed data downloaded to `benchmark/` and left unopened
+- [x] `samples.tsv` generated
+- [x] `samples.tsv` independently checked and committed to GitHub
+- [x] URL list converted to HTTPS and one file tested
+- [x] Sixteen FASTQ files downloaded
+- [x] All pass `gzip -t`, MD5 values match, mate read counts agree
+- [x] Read counts recorded
+- [x] `raw/` set read-only
+
+## Downloading: everything by location
+
+| Command | Where | Why |
+|------------------------|------------------------|------------------------|
+| `wget` IDF and SDRF | Login node | Under 20 kB, but needs the retry flags |
+| Reading the IDF and SDRF | Login node | Reading text files |
+| `awk` to build `samples.tsv` | Login node | Instant |
+| `wget` the processed data | Login node | 780 kB |
+| `sbatch download_fastq.sh` | **Compute node** | 1.5 GB, slow, survives logout |
+| `gzip -t`, `md5sum`, read counts | Login node | Quick, though sixteen files takes a few minutes |
+| `chmod -R a-w` | Login node | Instant |
+
+# The reference genome and annotation
+
+Alignment compares our reads against a reference. That reference is actually **two separate files**, which do two different jobs, and the paper specifies only one of them. Understanding that gap is most of this section.
+
+## Two files, two jobs
+
+| File | What it is | Which step needs it |
+|-------------------|-------------------|----------------------------------|
+| **Genome FASTA** | The chromosome sequences — roughly 12 million letters | Building the index (step 2), alignment (step 3) |
+| **Annotation GTF** | A table of where genes, transcripts and exons sit on those chromosomes | Quantification (step 5), differential testing (step 6) |
+
+Alignment does not need the annotation at all: it only asks *where in the genome did this read come from*. Quantification cannot work without it, because *how many reads landed on each gene* is meaningless until something defines where the genes are. That distinction matters here, because the paper specifies the first file and is silent about the second.
+
+## What the paper specifies
+
+The Key Resources Table gives one row for the reference:
+
+```         
+S. cerevisiae (strain S288C) reference genome, version R64-1-1
+Saccharomyces Genome Database (SGD)
+https://downloads.yeastgenome.org/sequence/S288C_reference/genome_releases
+```
+
+And the IDF repeats it: reads were mapped to the S288C genome, version R64-1-1, from SGD, using TopHat 2.0.9.
+
+That is the **genome sequence, for alignment**. It is well specified: R64-1-1 is a named assembly, the sequence is fixed, and the same letters are distributed by SGD, Ensembl, NCBI and UCSC alike.
+
+## What the paper does not specify
+
+**No annotation file is named anywhere** — not in the paper, not in the supplementary methods, not in the deposit. Yet Cufflinks and Cuffdiff cannot have run without one. The file that determined which genes exist, where their boundaries lie, and therefore every number in Tables S6 and S7, is simply absent from the record.
+
+:::: callout-important
+::: callout-important
+## What "R64-1-1" does and does not pin down
+
+This is the conceptual knot, and it is worth being precise about. The name does two jobs, not the three we expected / require for future steps.
+
+|                                      | Does `R64-1-1` fix it? |
+|--------------------------------------|------------------------|
+| The genome **sequence**              | **Yes**, completely    |
+| The **assembly** structure           | **Yes**                |
+| The **gene annotation** on top of it | **No**                 |
+
+The assembly has been frozen since 2011. The annotation has not: gene boundaries get corrected, dubious ORFs reclassified, new non-coding features added. SGD and Ensembl both keep revising their annotation of the *same* unchanged sequence, and neither calls the result a new assembly.
+
+So the paper has told us the sequence completely and the annotation not at all — and the annotation is what Cufflinks and Cuffdiff actually use to decide what a gene is.
+:::
+::::
+
+## Why Ensembl, when the paper says SGD
+
+The short answer: **we are not using a different version**. Ensembl does not produce its own yeast assembly — it imports the one SGD publishes. Ensembl's R64-1-1 and SGD's R64-1-1 are the same letters in the same order. The paper's requirement is met exactly.
+
+What differs between the two distributors is the packaging: how the chromosomes are named, which file formats are offered, and which annotation ships alongside. Our reasons for choosing Ensembl are all about the annotation, not the sequence:
+
+**1. Biotype labels.** The IDF told us the authors excluded rRNA, tRNA and non-coding RNA from quantification. Building that exclusion list needs an annotation that records what kind of RNA each gene makes. Ensembl tags every feature with `gene_biotype "rRNA"` and so on, which makes the mask a one-line filter.
+
+**2. GTF format.** Cufflinks and Cuffdiff expect GTF. SGD distributes GFF. Conversion is possible, but it is an extra step and an extra way to go wrong.
+
+**3. One source for both files.** Taking the sequence from one database and the annotation from another is the single most effective way to destroy an RNA-seq analysis without producing an error message.
+
+**4. A single citable release number.** "Ensembl release 96" is a complete specification someone else can follow exactly. "SGD, R64-1-1, downloaded at some point" is precisely what we are criticising.
+
+## Why a 2019 release rather than the current one
+
+Having chosen Ensembl, we still have to choose *when*. Ensembl archives every release, so the annotation as it stood in 2019 is as easy to download as today's.
+
+We use a **2019 release**, because the point of this project is to reproduce what the authors did, and the annotation they used was necessarily one that existed in 2019. Taking a 2026 annotation would introduce seven years of revised gene models into a comparison that is supposed to isolate everything else.
+
+Ensembl's release dates make the choice concrete: release 95 in January 2019, 96 in April 2019, 97 in July 2019, 98 in September 2019.
+
+::: callout-tip
+## Dating their analysis from the data itself
+
+We can narrow the window rather than guess at it, using two pieces of evidence we already have.
+
+The IDF records the **date of experiment as 2019-02-21**. And when we downloaded the FASTQ files, `wget` preserved EBI's own timestamps, which read **Jul 23 2019** — the date the reads were uploaded to ENA.
+
+So the analysis sits between late February and late July 2019. The authors had finished aligning and quantifying before they deposited. **Ensembl 96, released April 2019, falls in the middle of that window** and is the most defensible single choice.
+
+It is still an inference. They used SGD rather than Ensembl, so what we are really doing is matching the *era* of the annotation rather than the exact file. But since Ensembl imports SGD's yeast annotation, a release from April 2019 should carry substantially the gene models SGD was distributing at the time — which is far closer than anything from 2026.
+:::
+
+The FASTA is a separate matter: the assembly is frozen, so the sequence is identical in every release. We take it from the same release directory anyway, so that the two files are unambiguously a matched pair.
+
+::: callout-important
+## Problems with files coming from different sources - The naming trap
+
+Different databases write the same chromosome names differently. SGD writes `chrI`, `chrII`, `chrIII`; Ensembl writes `I`, `II`, `III`. The sequences behind those names are identical.
+
+Now imagine mixing them. We align against the SGD genome, so every alignment records *this read mapped to* `chrI` *at position 5,000*. Then we quantify with an Ensembl annotation, which says *gene YAL069W is on* `I`*, positions 335 to 649*.
+
+The software compares the strings `chrI` and `I`, finds no match, and concludes there are no reads on that chromosome. It does the same for all sixteen.
+
+**The result is a successful alignment and a count table of zeros.** No error, no warning — nothing has technically gone wrong. This is among the most common ways an RNA-seq analysis fails silently.
+
+That's why we have decided that both files should better come from the same place, and we verify the names match before building anything.
+:::
+
+## Which annotation Cufflinks and Cuffdiff see
+
+One annotation is used throughout, and three things depend on it:
+
+| Used for | File | Note |
+|-------------------|-------------------|----------------------------------|
+| Quantification (Cufflinks) | `R64.gtf` | Defines the genes whose expression is measured |
+| Masking (Cufflinks `-M`) | `mask.gtf` | A filtered subset of the same file, not a different annotation |
+| Differential testing (Cuffdiff) | `R64.gtf` | Must be the same file Cufflinks used |
+
+Different annotations at different steps would produce gene sets that do not line up, so the GTF is downloaded once, renamed once, and referenced by every step from there on.
+
+Yeast genes carry **systematic names** such as `YAL069W`, stable across databases and decades. Ensembl uses them as the gene identifier and carries the familiar standard name, such as `GND1`, alongside. So whichever naming Tables S6 and S7 use, our output should map onto theirs without an identifier / conversion step.
+
+## Step 1 — Confirm the 2019 release is still available
+
+**Run on: the login node.**
+
+```{bash}
+#| eval: false
+curl -s https://ftp.ensembl.org/pub/release-96/gtf/saccharomyces_cerevisiae/ \
+  | grep -o 'Saccharomyces_cerevisiae\.R64-1-1\.96\.gtf\.gz'
+```
+
+Expect `Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz`. If the directory is gone, the fallback order is 95, then 97, then 98 — all 2019 releases, all defensible. Record whichever we end up with.
+
+**What the command does.** `curl` fetches a URL and prints the response; asking for a *directory* returns the server's HTML index of its contents, and `-s` suppresses curl's progress meter so it does not pollute the output. The pipe sends that HTML to `grep`, and **`-o` prints only the matching text rather than the whole line** — essential here, because an HTML listing packs everything into a few enormous lines. In the pattern, `\.` means a literal full stop; an unescaped `.` would match any character.
+
+## Step 2 — Check CREATE can reach Ensembl
+
+**Run on: the login node.**
+
+A different host from EBI, so reachability is not guaranteed by anything we have done so far.
+
+```{bash}
+#| eval: false
+wget --retry-connrefused --tries=5 --waitretry=5 --spider \
+  https://ftp.ensembl.org/pub/release-96/fasta/saccharomyces_cerevisiae/dna/Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa.gz
+```
+
+`--spider` confirms the file exists and reports its size without downloading it. The retry flags are here for the same reason as everywhere else in this document.
+
+## Step 3 — Download both files
+
+**Run on: the login node.**
+
+Unlike the reads, these are small — a few megabytes — so a batch job would add queueing time for no benefit.
+
+```{bash}
+#| eval: false
+cd $BASE/ref
+
+wget --retry-connrefused --tries=20 --waitretry=10 -c \
+  https://ftp.ensembl.org/pub/release-96/fasta/saccharomyces_cerevisiae/dna/Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa.gz
+
+wget --retry-connrefused --tries=20 --waitretry=10 -c \
+  https://ftp.ensembl.org/pub/release-96/gtf/saccharomyces_cerevisiae/Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz
+
+gunzip Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa.gz
+gunzip Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz
+
+ls -lh
+```
+
+Note that the FASTA filename carries no release number — the assembly is frozen, so the file is the same in every release. Only the GTF is versioned, which is itself a neat illustration of the point made above: the sequence does not change, the annotation does.
+
+**`dna.toplevel` is the right FASTA.** Ensembl offers several variants whose names are not self-explanatory:
+
+| Variant | What it is | For us |
+|-------------------|-------------------|----------------------------------|
+| `dna.toplevel` | The full assembly, unmodified | **Yes** |
+| `dna_sm.toplevel` | Repeats in lower case (soft-masked) | No |
+| `dna_rm.toplevel` | Repeats replaced by N (hard-masked) | No — destroys sequence |
+| `cdna` / `cds` | Transcript or coding sequences, not chromosomes | No — a different kind of reference |
+
+The masking in those names means *repetitive-element* masking, which has nothing to do with the rRNA mask we build later.
+
+## Step 4 — Rename for TopHat
+
+**Run on: the login node.**
+
+TopHat looks for the genome FASTA **next to the index and with the same basename**. If the index is called `R64`, the FASTA must be `R64.fa` in the same directory, or TopHat will complain or quietly rebuild it.
+
+```{bash}
+#| eval: false
+mv Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa R64.fa
+mv Saccharomyces_cerevisiae.R64-1-1.96.gtf          R64.gtf
+```
+
+Renaming discards the release number, which is the one thing we most need to cite — so record it in `versions.md` in the same breath, while the original filenames are still on screen:
+
+```{bash}
+#| eval: false
+cat >> $BASE/versions.md << 'EOF'
+
+Reference, downloaded 2026-12-17
+  Ensembl release 96 (April 2019), assembly R64-1-1
+
+  Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa  -> R64.fa
+  Saccharomyces_cerevisiae.R64-1-1.96.gtf           -> R64.gtf
+
+  Paper used R64-1-1 from SGD: same assembly, identical sequence.
+  Ensembl chosen for gene_biotype labels (needed for the rRNA/tRNA/
+  ncRNA mask the IDF describes) and for GTF format.
+  Release 96 chosen as contemporary with the authors' analysis:
+  experiment 2019-02-21, reads uploaded to ENA 2019-07-23.
+EOF
+
+tail -20 $BASE/versions.md      # check it appended cleanly
+```
+
+Note `>>` and not `>`. Two angle brackets append; one would overwrite the file and erase the container record written earlier. The quoted `'EOF'` stops the shell expanding anything inside the block, so the text lands exactly as written.
+
+## Step 5 — Verify before building anything
+
+**Run on: the login node.**
+
+Seconds, and it prevents the silent failure described in the naming-trap callout.
+
+```{bash}
+#| eval: false
+cd $BASE/ref
+
+grep '>' R64.fa | head -20                         # chromosome names in the genome
+cut -f1 R64.gtf | grep -v '^#' | sort -u           # chromosome names in the annotation
+grep -c '>' R64.fa                                 # how many sequences
+```
+
+**What to expect:** both listings showing `I`, `II`, `III` … `XVI` and `Mito`, and a sequence count of 17. If one list says `chrI` and the other `I`, something came from the wrong place — stop and re-download.
+
+Then look at the biotypes, which are what the mask will filter on:
+
+```{bash}
+#| eval: false
+grep -o 'gene_biotype "[^"]*"' R64.gtf | sort | uniq -c | sort -rn
+```
+
+This lists every category present with a count. Two reasons to run it: it confirms the labels exist, and it gives their **exact spelling in this release**. The mask must match those strings literally, and guessing at them produces an empty mask that silently masks nothing.
+
+Record the output — it belongs in the methods and it is the input to the masking step.
+
+### A decision to record: the mitochondrial genome
+
+`dna.toplevel` includes the mitochondrial chromosome alongside the sixteen nuclear ones. We keep it.
+
+The paper says only that reads were mapped to the S288C genome, so including the whole assembly is the natural reading. It is also the better choice biologically: the Ehrlich pathway that produces isobutanol runs partly in mitochondria, so mitochondrial transcripts are signal rather than background. Excluding them would be the choice needing justification.
+
+## Step 6 — Build the genome index
+
+**Run on: a compute node, interactively.**
+
+Singularity is not installed on the login nodes. On a 12 Mb genome the build takes a couple of minutes, so `srun` is enough.
+
+```{bash}
+#| eval: false
+srun -p msc_appbio --mem=8G --time=01:00:00 --pty bash -l
+
+singularity exec --bind $BASE $BASE/containers/tophat.sif \
+  bowtie2-build $BASE/ref/R64.fa $BASE/ref/R64
+
+ls -lh $BASE/ref/R64*.bt2
+exit
+```
+
+Six `.bt2` files should appear. These are the index: a structure that lets the aligner find a 75-base sequence within 12 million bases almost instantly, instead of scanning the genome for every read.
+
+### What the build command is doing
+
+Four parts, reading left to right:
+
+| Part | What it does |
+|---------------------------------|---------------------------------------|
+| `singularity exec` | Start the image, run one command inside it, exit |
+| `--bind $BASE` | Make our project folder visible inside the container |
+| `$BASE/containers/tophat.sif` | Which image to start |
+| `bowtie2-build ...` | The command, as it exists *inside* that image |
+
+: The `--bind` is not optional. Without it the container cannot see `/scratch`, and the command fails with a file-not-found error for a file that is plainly there.
+
+The two arguments to `bowtie2-build` are **input then output prefix**: read `R64.fa`, and write index files whose names all begin `R64`. The prefix is not a filename — it is the stem that six files will be built on.
+
+### What an index actually is
+
+The aligner has to place tens of millions of 75-base reads into 12 million bases of genome. Scanning the genome for each read would take weeks. Instead the sequence is transformed once, in advance, into a structure that can be searched almost instantly — conceptually like building the index at the back of a book so a phrase can be found without reading every page.
+
+It is built **once** and reused by every sample, which is why it lives in the shared `ref/` folder rather than under anyone's own results directory. As with the containers, one of us builds it and the others simply use it.
+
+Six files appear, named `R64.1.bt2` through `R64.4.bt2` plus `R64.rev.1.bt2` and `R64.rev.2.bt2`. The `rev` pair encode the reverse of the sequence, which is what lets the aligner match reads from either strand. You never open these; TopHat finds them from the prefix.
+
+:::: callout-important
+::: callout-important
+## We are not using the Bowtie2 image we downloaded
+
+We pulled **two** containers that contain Bowtie2:
+
+| Image         | Bowtie2 inside | Used for the index? |
+|---------------|----------------|---------------------|
+| `bowtie2.sif` | 2.5.3          | **No**              |
+| `tophat.sif`  | **2.2.5**      | **Yes**             |
+
+The command above names `tophat.sif`, and that is deliberate.
+
+TopHat does not align anything itself. It is a coordinating program: at runtime it calls the Bowtie2 bundled inside its own image — the 2.2.5 our container checks found at `/usr/local/bin/bowtie2` — and hands the real work to it. Whatever index TopHat reads must therefore have been written by *that* binary.
+
+An index built by 2.5.3 may not be readable by 2.2.5. The dangerous part is that an incompatibility would not announce itself at the start: it would surface deep inside a long alignment run as a confusing error, or worse, as an alignment that completes with almost nothing mapped. Using one binary for both writing and reading removes the question entirely.
+
+There is an extra benefit also mentioned above. Bowtie2 2.2.5 dates from 2014 to 2015, so it is closer to what the authors would have been running in 2019 than a current release — this makes the replication more faithful, not less.
+
+`bowtie2.sif` stays where it is, recorded in `versions.md` as pulled and unused.
+:::
+::::
+
+## Reference: decisions recorded
+
+| Decision | What we did | Why |
+|-------------------|-------------------|----------------------------------|
+| Assembly | R64-1-1 | As the paper specifies |
+| Distributor | Ensembl, not SGD | Same assembly; biotype labels for the mask, GTF format, one source for both files |
+| Annotation release | **Ensembl 96, April 2019** | Contemporary with the authors' analysis, which the data dates to February–July 2019 |
+| FASTA variant | `dna.toplevel` | Unmasked, full assembly |
+| Mitochondrial genome | Included | Natural reading of the paper; biologically relevant here |
+| Index builder | `bowtie2-build` 2.2.5 from `tophat.sif` | Must match the Bowtie2 TopHat invokes |
+| Annotation for Cufflinks and Cuffdiff | The same `R64.gtf` throughout | Different annotations between steps would not line up |
+
+The sequence is identical to the paper's, and the annotation release is one we had to choose because the paper names none.
+
+## Reference: checklist
+
+- [x] Release 96 confirmed still available on the Ensembl FTP
+- [x] Ensembl reachable from CREATE
+- [x] FASTA and GTF downloaded from the same explicit release path
+- [x] Both decompressed and renamed to `R64.fa` and `R64.gtf`
+- [x] Chromosome names identical between the two files
+- [x] Sequence count is 17
+- [x] Biotype list recorded, with exact spellings
+- [x] Original filenames and release number in `versions.md`
+- [x] Index built with TopHat's own `bowtie2-build`
+- [x] Six `.bt2` files present
