@@ -1018,7 +1018,7 @@ Raw data is never modified. Everything downstream can be regenerated from it, bu
 
 # The reference genome and annotation
 
-Alignment compares our reads against a reference. That reference is actually **two separate files**, which do two different jobs, and the paper specifies only one of them. Understanding that gap is most of this section.
+Alignment compares our reads against a reference. That reference is actually **two separate files**, which do two different jobs, and the paper specifies only one of them.
 
 ## Two files, two jobs
 
@@ -1047,11 +1047,10 @@ That is the **genome sequence, for alignment**. It is well specified: R64-1-1 is
 
 **No annotation file is named anywhere** — not in the paper, not in the supplementary methods, not in the deposit. Yet Cufflinks and Cuffdiff cannot have run without one. The file that determined which genes exist, where their boundaries lie, and therefore every number in Tables S6 and S7, is simply absent from the record.
 
-:::: callout-important
 ::: callout-important
 ## What "R64-1-1" does and does not pin down
 
-This is the conceptual knot, and it is worth being precise about. The name does two jobs, not the three we expected / require for future steps.
+The name does two jobs, not the three we expected / require for future steps.
 
 |                                      | Does `R64-1-1` fix it? |
 |--------------------------------------|------------------------|
@@ -1059,11 +1058,10 @@ This is the conceptual knot, and it is worth being precise about. The name does 
 | The **assembly** structure           | **Yes**                |
 | The **gene annotation** on top of it | **No**                 |
 
-The assembly has been frozen since 2011. The annotation has not: gene boundaries get corrected, dubious ORFs reclassified, new non-coding features added. SGD and Ensembl both keep revising their annotation of the *same* unchanged sequence, and neither calls the result a new assembly.
+: The assembly has been frozen since 2011. The annotation has not: gene boundaries get corrected, dubious ORFs reclassified, new non-coding features added. SGD and Ensembl both keep revising their annotation of the *same* unchanged sequence, and neither calls the result a new assembly.
 
 So the paper has told us the sequence completely and the annotation not at all — and the annotation is what Cufflinks and Cuffdiff actually use to decide what a gene is.
 :::
-::::
 
 ## Why Ensembl, when the paper says SGD
 
@@ -1094,7 +1092,7 @@ We can narrow the window rather than guess at it, using two pieces of evidence w
 
 The IDF records the **date of experiment as 2019-02-21**. And when we downloaded the FASTQ files, `wget` preserved EBI's own timestamps, which read **Jul 23 2019** — the date the reads were uploaded to ENA.
 
-So the analysis sits between late February and late July 2019. The authors had finished aligning and quantifying before they deposited. **Ensembl 96, released April 2019, falls in the middle of that window** and is the most defensible single choice.
+So the analysis sits between late February and late July 2019. **Ensembl 96, released April 2019, falls in the middle of that window** and is the most defensible single choice.
 
 It is still an inference. They used SGD rather than Ensembl, so what we are really doing is matching the *era* of the annotation rather than the exact file. But since Ensembl imports SGD's yeast annotation, a release from April 2019 should carry substantially the gene models SGD was distributing at the time — which is far closer than anything from 2026.
 :::
@@ -1110,9 +1108,7 @@ Now imagine mixing them. We align against the SGD genome, so every alignment rec
 
 The software compares the strings `chrI` and `I`, finds no match, and concludes there are no reads on that chromosome. It does the same for all sixteen.
 
-**The result is a successful alignment and a count table of zeros.** No error, no warning — nothing has technically gone wrong. This is among the most common ways an RNA-seq analysis fails silently.
-
-That's why we have decided that both files should better come from the same place, and we verify the names match before building anything.
+**The result is a successful alignment and a count table of zeros.** No error, no warning — nothing has technically gone wrong. This would make our RNA-seq analysis fails silently. That's why we have decided that both files should better come from the same place, and we verify the names match before building anything.
 :::
 
 ## Which annotation Cufflinks and Cuffdiff see
@@ -1139,9 +1135,16 @@ curl -s https://ftp.ensembl.org/pub/release-96/gtf/saccharomyces_cerevisiae/ \
   | grep -o 'Saccharomyces_cerevisiae\.R64-1-1\.96\.gtf\.gz'
 ```
 
-Expect `Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz`. If the directory is gone, the fallback order is 95, then 97, then 98 — all 2019 releases, all defensible. Record whichever we end up with.
-
 **What the command does.** `curl` fetches a URL and prints the response; asking for a *directory* returns the server's HTML index of its contents, and `-s` suppresses curl's progress meter so it does not pollute the output. The pipe sends that HTML to `grep`, and **`-o` prints only the matching text rather than the whole line** — essential here, because an HTML listing packs everything into a few enormous lines. In the pattern, `\.` means a literal full stop; an unescaped `.` would match any character.
+
+**Our result:**
+
+```         
+Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz
+Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz
+```
+
+The filename appears **twice**, and I after some search I realised is normal rather than an error: an HTML directory listing writes each name once as the link target and once as the visible link text, so `grep -o` finds both. Release 96 is still on the server, so no fallback is needed.
 
 ## Step 2 — Check CREATE can reach Ensembl
 
@@ -1156,6 +1159,17 @@ wget --retry-connrefused --tries=5 --waitretry=5 --spider \
 ```
 
 `--spider` confirms the file exists and reports its size without downloading it. The retry flags are here for the same reason as everywhere else in this document.
+
+**Our result:**
+
+```         
+Connecting to ftp.ensembl.org (ftp.ensembl.org)|193.62.193.169|:443... connected.
+HTTP request sent, awaiting response... 200 OK
+Length: 3784201 (3.6M) [application/x-gzip]
+Remote file exists.
+```
+
+Connected on the first attempt, no retries needed — so Ensembl's host behaves better than EBI's did. The compressed genome is only **3.6 MB**, which tells us immediately that this is nothing like the FASTQ download.
 
 ## Step 3 — Download both files
 
@@ -1179,7 +1193,16 @@ gunzip Saccharomyces_cerevisiae.R64-1-1.96.gtf.gz
 ls -lh
 ```
 
-Note that the FASTA filename carries no release number — the assembly is frozen, so the file is the same in every release. Only the GTF is versioned, which is itself a neat illustration of the point made above: the sequence does not change, the annotation does.
+**Our result:** both downloaded in under a second — the genome at 54 MB/s and the annotation at 31 MB/s. After decompressing:
+
+```         
+-rw-rw----+ 1 k26121317 er_grp_msc_appbio 8.3M Mar 12  2019  Saccharomyces_cerevisiae.R64-1-1.96.gtf
+-rw-rw----+ 1 k26121317 er_grp_msc_appbio  12M Mar 11  2019  Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa
+```
+
+One thing worth noticing.
+
+**The whole yeast genome is 12 MB of text.** That is the entire organism's DNA written out as letters. It is also why every step of this project hoepfully will be fast compared with a mammalian dataset (remember what it was done in the lectures with Michelle) — the human genome is about 3 GB in the same format, roughly 250 times larger.
 
 **`dna.toplevel` is the right FASTA.** Ensembl offers several variants whose names are not self-explanatory:
 
@@ -1202,6 +1225,14 @@ TopHat looks for the genome FASTA **next to the index and with the same basename
 #| eval: false
 mv Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa R64.fa
 mv Saccharomyces_cerevisiae.R64-1-1.96.gtf          R64.gtf
+ls -lh
+```
+
+**Our result:**
+
+```         
+-rw-rw----+ 1 k26121317 er_grp_msc_appbio  12M Mar 11  2019 R64.fa
+-rw-rw----+ 1 k26121317 er_grp_msc_appbio 8.3M Mar 12  2019 R64.gtf
 ```
 
 Renaming discards the release number, which is the one thing we most need to cite — so record it in `versions.md` in the same breath, while the original filenames are still on screen:
@@ -1210,7 +1241,7 @@ Renaming discards the release number, which is the one thing we most need to cit
 #| eval: false
 cat >> $BASE/versions.md << 'EOF'
 
-Reference, downloaded 2026-12-17
+Reference, downloaded 2026-12-18
   Ensembl release 96 (April 2019), assembly R64-1-1
 
   Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa  -> R64.fa
@@ -1228,6 +1259,8 @@ tail -20 $BASE/versions.md      # check it appended cleanly
 
 Note `>>` and not `>`. Two angle brackets append; one would overwrite the file and erase the container record written earlier. The quoted `'EOF'` stops the shell expanding anything inside the block, so the text lands exactly as written.
 
+The `tail` confirmed the block landed once, directly below the container record, with nothing overwritten.
+
 ## Step 5 — Verify before building anything
 
 **Run on: the login node.**
@@ -1243,7 +1276,34 @@ cut -f1 R64.gtf | grep -v '^#' | sort -u           # chromosome names in the ann
 grep -c '>' R64.fa                                 # how many sequences
 ```
 
-**What to expect:** both listings showing `I`, `II`, `III` … `XVI` and `Mito`, and a sequence count of 17. If one list says `chrI` and the other `I`, something came from the wrong place — stop and re-download.
+**Result 1 — the genome.** In a FASTA file every sequence begins with a line starting `>`, so `grep '>'` lists them:
+
+```         
+>I    dna:chromosome chromosome:R64-1-1:I:1:230218:1 REF
+>II   dna:chromosome chromosome:R64-1-1:II:1:813184:1 REF
+>III  dna:chromosome chromosome:R64-1-1:III:1:316620:1 REF
+...
+>XVI  dna:chromosome chromosome:R64-1-1:XVI:1:948066:1 REF
+>Mito dna:chromosome chromosome:R64-1-1:Mito:1:85779:1 REF
+```
+
+The sixteen nuclear chromosomes in Roman numerals plus `Mito`, and each header also states the assembly (`R64-1-1`) and the chromosome's length. Chromosome I is the smallest at 230,218 bases and chromosome IV the largest at 1,531,933. This is the assembly we asked for, confirmed by the file itself rather than by its filename.
+
+**Result 2 — the annotation.** The same seventeen names, listed alphabetically by `sort` so the order looks odd — `IX` lands between `IV` and `Mito` because it is sorting text, not Roman numerals:
+
+```         
+I  II  III  IV  IX  Mito  V  VI  VII  VIII  X  XI  XII  XIII  XIV  XV  XVI
+```
+
+**Result 3:** `grep -c '>'` returned **17**.
+
+::: callout-tip
+## Why this check matters
+
+The two lists use **identical names**. Both say `I`, not one saying `chrI` and the other `I`.
+
+That is the whole purpose of taking both files from the same source, and it is why this check comes before anything is built. Had the names disagreed, the alignment would still have run perfectly and the quantification would have returned zero for every gene, with no error message anywhere.
+:::
 
 Then look at the biotypes, which are what the mask will filter on:
 
@@ -1252,9 +1312,27 @@ Then look at the biotypes, which are what the mask will filter on:
 grep -o 'gene_biotype "[^"]*"' R64.gtf | sort | uniq -c | sort -rn
 ```
 
-This lists every category present with a count. Two reasons to run it: it confirms the labels exist, and it gives their **exact spelling in this release**. The mask must match those strings literally, and guessing at them produces an empty mask that silently masks nothing.
+**Our result — seven categories:**
 
-Record the output — it belongs in the methods and it is the input to the masking step.
+| Count  | Biotype          | What it is                             | In the mask? |
+|-----------------|-----------------|----------------------|-----------------|
+| 40,231 | `protein_coding` | Ordinary genes — what we are measuring | No           |
+| 957    | `tRNA`           | Transfer RNA                           | **Yes**      |
+| 233    | `snoRNA`         | Small nucleolar RNA                    | **Yes**      |
+| 77     | `rRNA`           | Ribosomal RNA                          | **Yes**      |
+| 54     | `ncRNA`          | Other non-coding RNA                   | **Yes**      |
+| 36     | `pseudogene`     | Broken gene copies                     | No           |
+| 18     | `snRNA`          | Small nuclear RNA                      | **Yes**      |
+
+## These are lines, not genes
+
+40,231 does not mean yeast has forty thousand protein-coding genes — I found it has roughly six thousand. A GTF describes each gene with **several lines** (one for the gene, one for its transcript, one per exon...). Every one of those lines carries the `gene_biotype` tag, so the count is of annotation lines.
+
+That is fine for our purpose, because the mask is itself a list of lines. But it is worth knowing before anyone quotes 40,231 as a gene count in the report.
+
+The five categories marked above come to **1,339 lines**, and that is what the mask will contain. The mapping from the paper's wording is straightforward: `rRNA` and `tRNA` are named explicitly, and "non-coding RNA" covers `ncRNA`, `snoRNA` and `snRNA`.
+
+**`pseudogene` is a judgement call and we exclude it.** A pseudogene is a broken copy of a protein-coding gene, not a non-coding RNA, so it does not fall under the authors' description. Only 36 lines are involved, so the decision changes almost nothing — but it is a decision we will have to make.
 
 ### A decision to record: the mitochondrial genome
 
@@ -1266,7 +1344,7 @@ The paper says only that reads were mapped to the S288C genome, so including the
 
 **Run on: a compute node, interactively.**
 
-Singularity is not installed on the login nodes. On a 12 Mb genome the build takes a couple of minutes, so `srun` is enough.
+Singularity is not installed on the login nodes. On a 12 Mb genome the build takes a couple of minutes at most, so `srun` is enough.
 
 ```{bash}
 #| eval: false
@@ -1278,8 +1356,6 @@ singularity exec --bind $BASE $BASE/containers/tophat.sif \
 ls -lh $BASE/ref/R64*.bt2
 exit
 ```
-
-Six `.bt2` files should appear. These are the index: a structure that lets the aligner find a 75-base sequence within 12 million bases almost instantly, instead of scanning the genome for every read.
 
 ### What the build command is doing
 
@@ -1302,11 +1378,30 @@ The aligner has to place tens of millions of 75-base reads into 12 million bases
 
 It is built **once** and reused by every sample, which is why it lives in the shared `ref/` folder rather than under anyone's own results directory. As with the containers, one of us builds it and the others simply use it.
 
-Six files appear, named `R64.1.bt2` through `R64.4.bt2` plus `R64.rev.1.bt2` and `R64.rev.2.bt2`. The `rev` pair encode the reverse of the sequence, which is what lets the aligner match reads from either strand. You never open these; TopHat finds them from the prefix.
+### What came out
 
-:::: callout-important
-::: callout-important
-## We are not using the Bowtie2 image we downloaded
+`bowtie2-build` is extremely talkative — several hundred lines of progress as it sorts the genome into blocks. Almost none of it needs reading. Four things in that output are worth pulling out:
+
+**It built a "SMALL index".** Bowtie2 uses a compact format for genomes under about 4 billion bases and a larger one above that. Yeast is nowhere near the threshold, so the small format applies — which is simply a note that the genome is modest, not a warning.
+
+**The genome length came out as 12,157,105 bases**, which matches the 12 MB file and the sum of the chromosome lengths in the FASTA headers.
+
+**The base composition is right for yeast.** Near the end the output prints running totals of each base, from which the composition works out as roughly 31% A, 19% C, 19% G, 31% T — a **GC content of about 38%**. The accepted figure for *S. cerevisiae* is close to 38%, so the file really does contain yeast and not something else. Nobody planned this as a check; it falls out of the build log for free.
+
+Six files appeared:
+
+```         
+-rw-rw----+ 7.9M  R64.1.bt2
+-rw-rw----+ 2.9M  R64.2.bt2
+-rw-rw----+  161  R64.3.bt2
+-rw-rw----+ 2.9M  R64.4.bt2
+-rw-rw----+ 7.9M  R64.rev.1.bt2
+-rw-rw----+ 2.9M  R64.rev.2.bt2
+```
+
+About 24 MB in total. The `rev` pair encode the reversed sequence, which is what lets the aligner match reads coming from either strand of the DNA.We will never open any of these; TopHat finds all six from the prefix `R64`. \::: callout-important
+
+### We are not using the Bowtie2 image we downloaded
 
 We pulled **two** containers that contain Bowtie2:
 
@@ -1323,9 +1418,7 @@ An index built by 2.5.3 may not be readable by 2.2.5. The dangerous part is that
 
 There is an extra benefit also mentioned above. Bowtie2 2.2.5 dates from 2014 to 2015, so it is closer to what the authors would have been running in 2019 than a current release — this makes the replication more faithful, not less.
 
-`bowtie2.sif` stays where it is, recorded in `versions.md` as pulled and unused.
-:::
-::::
+`bowtie2.sif` stays where it is, recorded in `versions.md` as pulled and unused. \:::
 
 ## Reference: decisions recorded
 
