@@ -1,0 +1,932 @@
+---
+title: "AB&CC Group Project: Critical Roles of the Pentose Phosphate
+Pathway and GLN3 in Isobutanol-Specific
+Tolerance in Yeast"
+format: html
+editor: visual
+---
+
+# About this document
+
+This is the running record of our analysis. Every command we use lives here, with the reasoning next to it, so that the whole pipeline can be read from top to bottom and re-run by someone who was not in the room when we ran it.
+
+Two kinds of code appear:
+
+- **Bash chunks** are run on the **KCL CREATE HPC**, inside Singularity containers. They are set to `eval: false` so that rendering this document never tries to execute them locally. Instead, they should be copied into a terminal or an `sbatch` script.
+- **R chunks** are run **locally**, on the files we bring back from the HPC.
+
+# Background in brief
+
+Kuroda et al. screened the \~4,800-strain *Saccharomyces cerevisiae* deletion library for growth in isobutanol, and found two things: deleting pentose phosphate pathway genes (*GND1*, *ZWF1*) makes cells hypersensitive to every alcohol with four or more carbons, while deleting *GLN3* makes them specifically **more** tolerant of branched-chain alcohols. RNA-seq of the *gln3Δ* strain explained why: yeast produces isobutanol itself when degrading valine for nitrogen, so external isobutanol is misread as a nitrogen-starvation signal. The cell switches from growth to amino-acid scavenging and stops dividing. Remove Gln3p and the response cannot fire, tolerance rises and isobutanol production increases 4.9-fold.
+
+## What of this is reproducible
+
+Almost all of the paper is bench work. The genome-wide screen is plate-reader growth data that was never deposited as raw measurements, and the production experiments are high-performance liquid chromatography (HPLC). **Only the RNA-seq can be reproduced from public data**, and conveniently it is also the part that carries the paper's mechanistic claim.
+
+| Part of the paper | Reproducible? | Why |
+|-------------------|-------------------|-----------------------------------|
+| Deletion-library screen (Fig. 1–4) | No | Table S2 is the finished analysis, not raw data |
+| GO enrichment of screen hits (Table S5) | Partly | Gene lists are published, but GO itself has changed since 2019 |
+| **RNA-seq (Fig. 5, S6–S7, Tables S6–S7)** | **Yes** | Raw reads are public — this is our project |
+| Isobutanol production (Fig. 6) | No | HPLC measurements |
+
+: Our target is their headline number: **234 differentially expressed genes (153 down, 81 up)** between *gln3Δ* and wild type in 1.3% isobutanol.
+
+## The experimental design we are reproducing
+
+Eight libraries, four conditions, two biological replicates each:
+
+| Strain           | Isobutanol | Replicates |
+|------------------|------------|------------|
+| BY4741 wild type | 0%         | 2          |
+| BY4741 wild type | 1.3% (v/v) | 2          |
+| BY4741 *gln3Δ*   | 0%         | 2          |
+| BY4741 *gln3Δ*   | 1.3% (v/v) | 2          |
+
+: Illumina MiSeq, 75 bp paired-end. Accession **E-MTAB-8175**.
+
+The contrast that carries the mechanism is *gln3Δ* vs wild type, **both in isobutanol**.
+
+# Quality control and alignment
+
+This section covers the first three steps of the pipeline: quality control with FastQC and MultiQC, then the TopHat alignment. From here on, every command runs inside a container on a compute node.
+
+## Script conventions, from the module tutorials
+
+The tutorials established a house style for pipeline scripts, and I have tried to keep it. Their example looked like this:
+
+```         
+#!/bin/bash
+
+echo "start of the pipeline"
+
+baseDirectory="/scratch/grp/msc_appbio/containersPipelines/<k-number>/"
+resultsDirectory="/scratch/grp/msc_appbio/containersPipelines/"$1"/results/"
+
+singularity exec --bind "$resultsDirectory","$baseDirectory" "$baseDirectory"star-alignment_latest.sif STAR
+--runThreadN 2
+--genomeDir "$baseDirectory"mouseGenome
+--readFilesIn "$baseDirectory"f1.fastq.gz "$baseDirectory"f2.fastq.gz
+--outFileNamePrefix "$resultsDirectory"theAlignment --outSAMtype BAM SortedByCoordinate
+
+echo "end of the pipeline"
+```
+
+Five conventions worth naming, because I will reuse all of them for the fastqc, the multiqc and the tophat scripts:
+
+| Convention | Why it exists |
+|---------------------|---------------------------------------------------|
+| `baseDirectory` and `resultsDirectory` as quoted variables, each ending in a slash | Paths appear once at the top; the rest of the script is readable |
+| Paths built by concatenation, `"$baseDirectory"raw/file.fastq.gz` | The quotes close before the fixed part, so the variable expands cleanly |
+| `--bind "$resultsDirectory","$baseDirectory"` | Both locations made visible inside the container, comma-separated |
+| `echo "start of the pipeline"` and `"end of the pipeline"` | Bookends in the log, so a truncated run is obvious at a glance |
+| `$1` as an argument passed in at submission | One script, many runs, no editing between them |
+
+And the submission pattern:
+
+```         
+sbatch -p msc_appbio --ntasks=2 -J aAlign rnaSeqPipeline.sh <argument>
+```
+
+### Two places we deviate, deliberately
+
+**We write one script per stage, rather than reusing one file and commenting out the previous command.** In the tutorials we reused `rnaSeqPipeline.sh` and commented out each finished step, which was efficient for learning. For us the scripts go into the GitHub repository as part of the record, and a single file whose contents change between runs records nothing. So we keep `qcFastqc.sh`, `alignTopHat.sh` and so on as separate files.
+
+**We use backslash line continuations.** The tutorial warns that its commands must be typed "as a single line not separated by returns", because the flags are listed on separate lines with nothing joining them. A trailing `\` tells the shell the command continues on the next line, which gives the same result and is far easier to read and to review on GitHub.
+
+::: callout-important
+## The backslash has to be the last character on the line
+
+A single trailing space after `\` breaks it. The shell then treats the backslash as escaping that space, the line ends, and the remaining flags are executed as separate commands — which usually produces a baffling error about a command not being found.
+
+If a multi-line command behaves strangely, this is the first thing to check.
+:::
+
+## Our directory variables
+
+Adapted to our layout. The tutorials put `$1` in the results path because everyone shared one `containersPipelines` folder; our results are already separated by k-number, so `$USER` fills that role and `$1` is free for the sample name.
+
+```         
+baseDirectory="/scratch/grp/msc_appbio/Group15Article6/"
+resultsDirectory="/scratch/grp/msc_appbio/Group15Article6/results/"$USER"/"
+```
+
+Everything shared — `raw/`, `ref/`, `containers/` — hangs off `baseDirectory`. Everything we generate goes under `resultsDirectory`, so the three of us never overwrite each other.
+
+## Step 1 — FastQC
+
+**Run on: a compute node, as a batch job.**
+
+FastQC reads each FASTQ file and produces an HTML report: base quality along the read, adapter content, duplication, GC distribution, and the rest. It is our addition — the paper describes no quality control, and the IDF's `Quality Control Type` field is empty.
+
+It is deliberately **non-interventional**. Nothing is filtered or trimmed on the basis of what we see. If a library looks poor we report it and carry on, because discarding reads would change the comparison and we would no longer be reproducing their experiment.
+
+### Writing the FastQC script
+
+```{bash}
+#| eval: false
+nano -w $BASE/scripts/qcFastqc.sh
+```
+
+Type or paste the following:
+
+```         
+#!/bin/bash
+#SBATCH -p msc_appbio
+#SBATCH --ntasks=2
+#SBATCH --mem=8G
+#SBATCH --time=02:00:00
+#SBATCH -J qcFastqc
+#SBATCH -o /scratch/grp/msc_appbio/Group15Article6/logs/fastqc_%j.out
+#SBATCH -e /scratch/grp/msc_appbio/Group15Article6/logs/fastqc_%j.err
+
+echo "start of the pipeline"
+
+baseDirectory="/scratch/grp/msc_appbio/Group15Article6/"
+resultsDirectory="/scratch/grp/msc_appbio/Group15Article6/results/"$USER"/"
+
+mkdir -p "$resultsDirectory"fastqc
+
+singularity exec --bind "$resultsDirectory","$baseDirectory" \
+  "$baseDirectory"containers/fastqc.sif fastqc \
+  --threads 2 \
+  --outdir "$resultsDirectory"fastqc \
+  "$baseDirectory"raw/*.fastq.gz
+
+echo "end of the pipeline"
+```
+
+### Reading the script line by line
+
+| Line | What it does |
+|---------------------------|---------------------------------------------|
+| `mkdir -p ...fastqc` | Creates the output folder. FastQC refuses to start if `--outdir` does not already exist, so this cannot be left out |
+| `singularity exec` | Start the container, run one command inside it, exit |
+| `--bind "$resultsDirectory","$baseDirectory"` | Make both folders visible inside the container — the reads are in one, the output goes to the other |
+| `fastqc` | The command *inside* the image. FastQC is not installed on CREATE |
+| `--threads 2` | Process two files at once, matching `--ntasks=2` |
+| `--outdir ...fastqc` | Where the reports go |
+| `"$baseDirectory"raw/*.fastq.gz` | The sixteen input files |
+
+Three points worth mentioning:
+
+- **The wildcard is expanded by the shell, not by the container.** Before `singularity` runs at all, bash replaces `raw/*.fastq.gz` with sixteen explicit paths. This works only because those paths fall inside the bind — a wildcard that "silently matches nothing" inside a container is almost always a missing `--bind`.
+
+- **There is no `$1` in this script.** Unlike the alignment step, FastQC handles all sixteen files in one invocation, so nothing needs passing in at submission.
+
+- **`--threads 2` must agree with `--ntasks=2`.** The same rule as everywhere: what we ask Slurm for and what we tell the program have to match.
+
+### Submitting it
+
+```{bash}
+#| eval: false
+sbatch $BASE/scripts/qcFastqc.sh
+squeue --me
+```
+
+**Our result:** job `39377576`, which appeared in `squeue` as `R` on `arc-hpc-comp258` and was gone within a couple of minutes.
+
+### Checking it actually worked
+
+A job vanishing from `squeue` only means it stopped. It does not say whether it succeeded.
+
+```{bash}
+#| eval: false
+ls $BASE/results/$USER/fastqc | wc -l      # expect 32
+sacct -j 39377576 --format=JobID,JobName,State,Elapsed,ExitCode
+cat $BASE/logs/fastqc_39377576.out
+```
+
+**Our result:**
+
+```         
+32
+
+JobID        JobName      State    Elapsed  ExitCode
+------------ ---------- --------- --------- --------
+39377576       qcFastqc COMPLETED  00:01:14      0:0
+39377576.ba+      batch COMPLETED  00:01:14      0:0
+```
+
+Thirty-two files, not sixteen: FastQC writes an HTML report **and** a zip of the underlying numbers for every input. Each HTML is around 670–690 kB, 18 MB in total.
+
+`ExitCode 0:0` is the authoritative answer — zero means the last command in the script finished without error.
+
+::: callout-tip
+## This is what the echo bookends are for
+
+The `.out` file should contain, as its first and last lines:
+
+```         
+start of the pipeline
+...
+end of the pipeline
+```
+
+**Both present means the script ran to completion.** If only `start of the pipeline` appears, the program died in the middle and the script never reached its final line. That is the whole value of the convention borrowed from the module tutorials: success or failure is readable at a glance, without interpreting a single line of the tool's own output.
+
+Ours had both, with sixteen `Analysis complete for ERR34500xx_x.fastq.gz` lines between them — one per input file.
+:::
+
+## Step 2 — MultiQC
+
+**Run on: a compute node.** Quick enough for an interactive session, but keeping it as a script means it is recorded.
+
+Sixteen separate HTML reports are not something someone would actually compare, that's why we include MultiQC. MultiQC reads all of them and produces one page where every library appears on the same axes — which is the only way the depth differences, adapter content and quality drop-off become visible side by side.
+
+```{bash}
+#| eval: false
+nano -w $BASE/scripts/qcMultiqc.sh
+```
+
+```         
+#!/bin/bash
+#SBATCH -p msc_appbio
+#SBATCH --ntasks=2
+#SBATCH --mem=4G
+#SBATCH --time=00:30:00
+#SBATCH -J qcMultiqc
+#SBATCH -o /scratch/grp/msc_appbio/Group15Article6/logs/multiqc_%j.out
+#SBATCH -e /scratch/grp/msc_appbio/Group15Article6/logs/multiqc_%j.err
+
+echo "start of the pipeline"
+
+baseDirectory="/scratch/grp/msc_appbio/Group15Article6/"
+resultsDirectory="/scratch/grp/msc_appbio/Group15Article6/results/"$USER"/"
+
+singularity exec --bind "$resultsDirectory","$baseDirectory" \
+  "$baseDirectory"containers/multiqc.sif multiqc \
+  --outdir "$resultsDirectory"multiqc \
+  "$resultsDirectory"fastqc
+
+echo "end of the pipeline"
+```
+
+The structure is identical to the FastQC script — same variables, same bind, same bookends — with one difference worth noting: **MultiQC is given a directory, not a list of files.** It walks that directory looking for output it recognises, finds the sixteen FastQC zips, and parses them. There is no wildcard here because MultiQC does the searching itself.
+
+```{bash}
+#| eval: false
+sbatch $BASE/scripts/qcMultiqc.sh
+squeue --me
+
+ls $BASE/results/$USER/multiqc
+```
+
+**Our result:** job `39377627`, finished in seconds, producing:
+
+```         
+multiqc_data    multiqc_report.html
+```
+
+`multiqc_report.html` is the page we read. `multiqc_data/` holds the parsed numbers behind every plot as plain text files — useful later if we want a figure in R rather than a screenshot.
+
+## Step 3 — Getting the report onto a laptop
+
+CREATE gives us a text terminal and nothing else. An HTML page cannot be opened there, so the file has to be copied to a machine with a browser. For that, we need to open a new terminal window and do not ssh into CREATE. Then run the following:
+
+```{bash}
+#| eval: false
+# on your laptop
+sftp Create:/scratch/grp/msc_appbio/Group15Article6/results/k26121317/multiqc/multiqc_report.html .
+```
+
+That is `sftp host:remote-path local-destination`, where `.` means the folder we are currently in. `Create` is the key alias set up in the HPC lecture; `k26121317@hpc.create.kcl.ac.uk` works just as well.
+
+**Our result:** 4,764 kB transferred at 9.1 MB/s.
+
+::: callout-important
+## Use `sftp`, not `scp`
+
+I tried both, seconds apart in the same terminal. `scp` closed the connection without ever prompting:
+
+```         
+Connection closed by 193.61.202.210 port 22
+scp: Connection closed
+```
+
+`sftp` with an identical path worked:
+
+```         
+Enter passphrase for key '/Users/.../.ssh/create_msc':
+Connected to Create.
+Fetching /scratch/.../multiqc_report.html to ./multiqc_report.html
+multiqc_report.html    100% 4764KB   9.1MB/s   00:00
+```
+
+The difference is visible in those two outputs: `sftp` asked for the key passphrase and `scp` did not. CREATE's authentication needs that prompt, and `scp` never offered it.
+
+**Advise for the rest group: use `sftp` for CREATE transfers.** For a whole folder later, `sftp` has `get -r`.
+:::
+
+Two other things that caused confusion and are worth knowing:
+
+**`get` is an sftp command, not a shell command.** Typed at a bash prompt it gives `get: command not found`. In the interactive form we connect first, wait for the `sftp>` prompt, and then type `get`. The one-line form above avoids this entirely.
+
+**`sftp host get path .` does not work.** That is four arguments, and sftp prints its usage message. The one-shot form takes exactly two: `host:path` and the destination.
+
+## Step 4 — What to look for in the report
+
+Open `multiqc_report.html` by double-clicking it. It is self-contained and works offline.
+
+We are reading, not acting. Six things matter:
+
+| Panel | What we expect | What would be notable |
+|-------------------|-------------------|----------------------------------|
+| **General Statistics** | One row per file, sixteen rows | The quickest overall read; the obvious screenshot for the report |
+| **Sequence counts** | The depths from the verification step — 1.33 M to 3.72 M pairs | Confirms the files are what we think they are |
+| **Per-base quality** | High at the start, declining toward the 3' end; mate 2 worse than mate 1 | A library collapsing much earlier than the others |
+| **Adapter content** | Low | Substantial adapter read-through, which would be a real finding |
+| **Duplication** | Moderate to high | Normal for RNA-seq, where abundant transcripts genuinely repeat |
+| **Per-sequence GC** | A single clean peak near 38–40% | A second peak, suggesting contamination |
+
+The GC expectation is not a guess: the `bowtie2-build` log in the previous section put the genome at about 38% GC, so the reads should sit close to that.
+
+## Step 5 — What the report said
+
+**Run on: a laptop, reading. Nothing is executed here.**
+
+This section records what the sixteen FastQC reports contained.
+
+The numbers below come from the plain-text tables MultiQC writes alongside the HTML, which are easier to quote than a screenshot:
+
+```{bash}
+#| eval: false
+cd $BASE/results/$USER/multiqc/multiqc_data
+ls
+column -t multiqc_general_stats.txt
+```
+
+### Part 1 — The technical quality is excellent
+
+**Per-base sequence quality passed in all sixteen files.**
+
+A quality score is a number Illumina assigns to every base it reads, saying how confident the machine is in that letter. The scale is logarithmic: **Q20** means a 1-in-100 chance the base is wrong, **Q30** means 1 in 1,000, **Q40** means 1 in 10,000. Anything above Q30 is conventionally called good.
+
+|                     | mean quality across all positions |
+|---------------------|-----------------------------------|
+| First mates (`_1`)  | **Q36.3**                         |
+| Second mates (`_2`) | **Q35.3**                         |
+
+- Q36 is roughly one error in four thousand bases. Nothing here is close to a threshold, and no library departs from the others.
+
+- **The second mate is worse in every single library.** Not most — all eight.
+
+- **Adapter content is negligible.** The maximum anywhere was **0.11%** for the Illumina universal adapter. All sixteen files pass.
+
+Adapters are the short synthetic sequences ligated to each fragment so it can bind to the flow cell. If a fragment is shorter than the read length, the machine reads off the end of the real DNA and into the adapter, and those bases match nothing in the genome. At 0.11% this is not happening to any meaningful degree. The paper describes no trimming; we are not trimming; and the data confirm there was nothing to trim. Had the figure come back at 15%, we would have had a genuine finding — an unreported quality problem the authors carried into their alignment — and it would have had to go in the discussion. It did not, so it does not.
+
+### Part 2 — The reads were trimmed before deposit
+
+Quality by position, taking `gln3_13_r1` as representative:
+
+```         
+position:    1     16     28     40     52     64     76
+quality:  33.1   36.8   36.5   36.9   36.6   36.5   36.0
+```
+
+**This curve is flat.** An ordinary untrimmed Illumina run declines steadily toward the 3′ end, often falling several quality points over the last twenty bases. Here the quality at base 76 is essentially the quality at base 16. A flat curve across the full read length does not happen naturally. It happens when reads with poor 3′ ends have already had those ends cut off, so that only high-quality bases survive at the far positions. Two other observations point the same way:
+
+- **Read lengths range from 35 to 76 bp**, not a uniform 76. Untrimmed Illumina reads are all exactly the same length, because the machine takes a fixed number of cycles. A spread of lengths means something removed bases from some reads and not others.
+
+::: callout-important
+## The fourth undocumented processing step
+
+The paper's methods do not mention trimming. This is now the fourth thing we have found that was done to these data and not written down:
+
+| \# | What was done | Where we found it |
+|------------------|--------------------|----------------------------------|
+| 1 | rRNA, tRNA and ncRNA excluded from quantification | IDF file in the deposit |
+| 2 | A value of 1 added to all FPKM before fold changes | IDF file in the deposit |
+| 3 | Per-library insert sizes measured and available | SDRF file in the deposit |
+| 4 | **Quality trimming applied to the reads** | **Inferred from the data themselves** |
+
+The fourth differs from the first three in an important way. Those were *recorded somewhere* — in the deposit, if not in the paper. This one is recorded nowhere. We know it happened because the data carry the signature, not because anyone said so.
+
+That makes it the weakest of the four as a claim and the most interesting as an observation. We cannot say which tool was used, what quality threshold was applied, or what minimum length was enforced. We can only say that something was, and that a reader following the methods section alone would start from reads that are not the reads the authors started from.
+
+For the report, this belongs in the discussion as a limitation of reproducibility rather than a criticism of the result. Trimming before deposit is normal practice; not recording it is the problem, because it is unrecoverable.
+:::
+
+### Part 3 — The libraries are heavily ribosomal
+
+This is the finding, and it is not a small one.
+
+**What "overrepresented" means.** FastQC counts how often each exact sequence appears. In a normal RNA-seq library, fragments start at essentially random positions along each transcript, so even for a highly expressed gene one would rarely see the identical 50-base string thousands of times. When it happens, it means one specific molecule is present in enormous excess.
+
+**Nineteen of the twenty most overrepresented sequences across the whole experiment are yeast ribosomal RNA**, and each one appears in all eight libraries. The twentieth is a run of Ns — uncalled bases, a machine artefact, 0.37% of reads.
+
+| Sequence (first 50 bases) | Identity | Occurrences |
+|------------------------------|---------------------|---------------------|
+| `CTCACCAGGTCCAGACACAATAAGGATTGACAGATTGAGAGCTCTTTCTT` | 18S rRNA | 275,026 |
+| `CCTGCCAGTAGTCATATGCTTGTCTCAAAGATTAAGCCATGCATGTCTAA` | 18S rRNA (5′ end) | 215,458 |
+| `CGGATCTCTTGGTTCTCGCATCGATGAAGAACGCAGCGAAATGCGATACG` | 5.8S rRNA | 99,135 |
+| `CTTGGTTCTCGCATCGATGAAGAACGCAGCGAAATGCGATACGTAATGTG` | 5.8S rRNA | 88,164 |
+| `GTTTGAGGCAATAACAGGTCTGTGATGCCCTTAGACGTTCTGGGCCGCAC` | 25S rRNA | 31,338 |
+| `AGTACCCGCTGAACTTAAGCATATCAATAAGCGGAGGAAAAGAAACCAAC` | 25S rRNA (5′ end) | 46,850 |
+
+Each rRNA sequence shows as overrepresented in exactly **eight** of the sixteen files, which at first looks like half. This caught me a bit by surprise / thought it was incorrect byt it is not: it is all eight libraries, in one mate only. The two mates read opposite strands of the same fragment, so the same rRNA region produces one sequence in `_1` and its reverse complement in `_2`. Eight out of sixteen, in this pattern, means universal.
+
+### How much of each library is ribosomal
+
+| Sample       | Overrepresented (mate 1) | Duplication | Multi-aligned |
+|--------------|--------------------------|-------------|---------------|
+| `gln3_13_r1` | **52.6%**                | 89.5%       | **92.4%**     |
+| `gln3_13_r2` | 46.4%                    | 89.5%       | 79.4%         |
+| `wt_13_r1`   | 46.0%                    | 87.4%       | 85.1%         |
+| `gln3_0_r1`  | 42.4%                    | 87.1%       | **71.3%**     |
+| `wt_13_r2`   | 37.5%                    | 83.1%       | 78.9%         |
+| `gln3_0_r2`  | 30.4%                    | 85.2%       | 85.5%         |
+| `wt_0_r1`    | 28.1%                    | 83.1%       | 82.0%         |
+| `wt_0_r2`    | 22.3%                    | 80.6%       | 73.7%         |
+
+**Between a fifth and a half of every library is overrepresented sequence**, with a mean of 38% across the first mates. Duplication runs at 80 to 90% in all sixteen files, and FastQC fails every one of them on that module.
+
+### Part 4 — Testing the multi-mapping hypothesis
+
+Step 7 will show that 71 to 92% of mapped reads align to more than one place, and will argue from the variation between libraries that this reflects library composition rather than a software artefact — with rRNA as the suspect, because the rDNA locus on chromosome XII is a tandem repeat of roughly a hundred near-identical copies.
+
+The prediction made before opening the report was specific: **the library with the highest multi-alignment rate should show markedly more overrepresentation than the one with the lowest.**
+
+**It half worked.**
+
+✅ **The extreme case holds.** `gln3_13_r1` is top of both columns — 92.4% multi-aligned and 52.6% overrepresented, the highest of the eight on each measure independently.
+
+❌ **The ranking overall does not.** The correlation across all eight samples is only **r = 0.43**, which with eight points is weak. `gln3_0_r1` is the clearest failure: lowest multi-alignment rate of the set at 71.3%, yet fourth-highest overrepresentation at 42.4%.
+
+::: callout-important
+## What to conclude, and what not to
+
+- **The identity question is settled.** Ribosomal RNA is present at very high levels in every library. This is not an inference from the multi-mapping rate — it is a direct observation from sequence content and sequence duplication, two measurements that agree, made by a tool that never saw the genome.
+
+- **The quantity question is not settled by FastQC**. FastQC's overrepresentation metric counts reads that are **exact duplicates of one another**. It therefore catches rRNA reads that happen to start at identical positions and misses every rRNA read that starts anywhere else. It is a lower bound on rRNA content, and a noisy one whose noise depends on sequencing depth — which varies 2.8-fold across our libraries. Expecting it to rank samples by rRNA content was asking it for something it does not measure.
+:::
+
+### Part 5 — How this governs the rest of the project
+
+The QC step was expected to confirm the data were usable. It did that, but it also changed the status of a decision taken earlier on much thinner evidence.
+
+#### The rRNA mask is now mandatory, not a refinement
+
+The sequence of how we came to this is worth setting out, because it is the clearest example in the project of what reproducing a study involves:
+
+| Stage | What we knew | Strength |
+|------------------|---------------------------|---------------------------|
+| Reading the paper | Nothing — the methods do not mention it | — |
+| Reading the IDF in the deposit | The authors excluded rRNA, tRNA and ncRNA from quantification | A documented instruction, source unexplained |
+| Building the annotation | The GTF contains 1,339 such lines, so a mask is constructible | Feasible, but still optional-looking |
+| Alignment summaries | 71–92% multi-alignment, varying by library | Suggestive, two explanations |
+| **FastQC and MultiQC** | **22–53% of reads are rRNA, in every library** | **Decisive** |
+
+Each step strengthened the one before, and the last one changes the nature of the conclusion.
+
+**Why it matters arithmetically.** FPKM — Fragments Per Kilobase of transcript per Million mapped reads — divides each gene's read count by the total number of mapped reads in the library. That total is the denominator for every gene.
+
+If 22% of one library and 52% of another are ribosomal, and rRNA is left in the denominator, then:
+
+- Every gene's FPKM is deflated, because the denominator is inflated by reads that are not messenger RNA.
+- **The deflation differs per library**, because the rRNA fraction differs per library — by more than a factor of two across our eight.
+- Comparing an FPKM from a 52%-rRNA library against one from a 22%-rRNA library therefore compares numbers scaled differently, and the difference between them is partly an artefact of library preparation rather than biology.
+
+Since the entire experiment is a set of between-condition comparisons — wild type against *gln3*Δ, with isobutanol against without — a per-library scaling error of this size would propagate straight into the fold changes. Cufflinks' `-M` option exists precisely to remove these reads from the calculation.
+
+::: callout-important
+## IMPORTANT for the Cufflinks stage
+
+Masking is not an optional refinement. **It is necessary.** Running Cufflinks without `-M` on these libraries will produce FPKM values that differ systematically between samples for reasons that have nothing to do with isobutanol or *GLN3*, and the differential expression built on them will not match the paper.
+
+The mask file was specified when the annotation was built: rRNA + tRNA + ncRNA + snoRNA + snRNA, 1,339 lines from the GTF, pseudogenes deliberately excluded.
+:::
+
+#### It also explains why the authors did it
+
+The paper never says why rRNA was excluded, and the IDF only says that it was. The QC supplies the missing reason: it was a necessity. That will be worth a sentence in the discussion, because it reframes the omission. The authors did something necessary and did not report it — the result is sound, the record is incomplete, and a reader working only from the paper would get different numbers without ever knowing why.
+
+#### Two smaller consequences
+
+**Duplicate removal needs thinking about.** The pipeline includes PicardTools, and the obvious use is marking duplicates. With 80–90% duplication driven largely by rRNA, aggressive duplicate removal would discard a great deal — and in RNA-seq, high duplication at a highly expressed gene is real signal, not a PCR artefact. The paper's use of Picard should be checked before assuming `MarkDuplicates` with removal is intended.
+
+**Effective depth is lower than it looks.** The 17.5 M read pairs are not 17.5 M informative pairs. If roughly a third is ribosomal, the usable depth is closer to 11 or 12 M — and unevenly distributed, since `gln3_13_r1` loses proportionally more than `wt_0_r2`. This is worth stating when discussing the statistical power of the comparisons, particularly with n = 2.
+
+### Part 6 — What the red crosses actually mean
+
+The summary across all sixteen files holds the following information:
+
+| Module | Result | Why |
+|-----------------|-----------------|-------------------------------------|
+| Basic Statistics | ✅ pass ×16 |  |
+| **Per Base Sequence Quality** | ✅ **pass ×16** | **The one that matters most** |
+| Per Sequence Quality Scores | ✅ pass ×16 |  |
+| Per Base N Content | ✅ pass ×16 |  |
+| Adapter Content | ✅ pass ×16 | 0.11% maximum |
+| Per Tile Sequence Quality | ⚠️ warn ×8 | First mates only; minor flow-cell variation |
+| Sequence Length Distribution | ⚠️ warn ×16 | The 35–76 bp range, i.e. prior trimming |
+| Per Sequence GC Content | ⚠️/❌ ×14 | The two-component mixture described above |
+| **Per Base Sequence Content** | ❌ **fail ×16** | Random hexamer priming — see below |
+| **Sequence Duplication Levels** | ❌ **fail ×16** | rRNA |
+| **Overrepresented Sequences** | ❌ **fail ×14** | rRNA |
+
+## Every technical module passes; every failure is compositional
+
+Distinction between technical and compositional failure:
+
+- A **technical** failure means the machine did not read the bases reliably — low quality scores, uncalled bases, adapter read-through. There are none of those here.
+
+- A **compositional** failure means the machine read the bases perfectly and the molecules in the tube were not what FastQC's default expectations assume. All four failures above are of this kind.
+
+`Per Base Sequence Content` deserves a specific note because it fails in essentially every RNA-seq experiment ever run. RNA-seq library preparation primes reverse transcription with random hexamers, which are not actually random in their binding preferences, so the first ten or so bases of every read carry a reproducible compositional bias. FastQC compares base composition against a flat expectation and fails it. This has been a known, harmless artefact for over a decade.
+
+**Nothing in this report is a reason to discard a library, re-run a sample, or change the alignment.** The one thing it changes is downstream, and it is the masking. We don't have to worry about anything else.
+
+### Part 7 — What to record
+
+Three things for the methods section, and one for the discussion.
+
+**Methods:** per-base quality passed in all sixteen files with mean Q36.3 and Q35.3 for first and second mates; adapter content below 0.11% so no trimming was applied; libraries contain 22–53% overrepresented sequence, predominantly ribosomal RNA, which is excluded from quantification by the mask.
+
+**Discussion:** the evidence that reads were trimmed before deposit, as an unrecoverable gap in the published methods — the fourth such gap, and the only one not documented anywhere.
+
+## Step 6 — TopHat alignment
+
+**Run on: a compute node, one batch job per sample.**
+
+This is the step the whole setup has been building toward, and the one where the per-sample insert sizes in `samples.tsv` finally get used.
+
+### Reading per-sample values from the sample sheet
+
+Each library has its own fragment length, so we cannot hard-code anything in the script. It takes the sample name as `$1` and looks the rest up:
+
+```         
+sample="$1"
+run=$(awk -F'\t' -v s="$sample" '$1==s {print $5}' "$baseDirectory"raw/samples.tsv)
+innerDist=$(awk -F'\t' -v s="$sample" '$1==s {print $8}' "$baseDirectory"raw/samples.tsv)
+innerSd=$(awk -F'\t' -v s="$sample" '$1==s {print $9}' "$baseDirectory"raw/samples.tsv)
+```
+
+`$(...)` captures a command's output into a variable. Each `awk` finds the row whose first column matches the sample name and prints one field from it — column 5 is the run accession, 8 is `inner_dist`, 9 is `inner_sd`.
+
+This is why the sample sheet carries those columns. Everything the alignment needs to know about a library is looked up from one table at run time, and no value is written twice anywhere in the project.
+
+### The script
+
+```{bash}
+#| eval: false
+nano -w $BASE/scripts/alignTopHat.sh
+```
+
+```         
+#!/bin/bash
+#SBATCH -p msc_appbio
+#SBATCH --ntasks=2
+#SBATCH --mem=16G
+#SBATCH --time=12:00:00
+#SBATCH -o /scratch/grp/msc_appbio/Group15Article6/logs/tophat_%j.out
+#SBATCH -e /scratch/grp/msc_appbio/Group15Article6/logs/tophat_%j.err
+
+echo "start of the pipeline"
+
+baseDirectory="/scratch/grp/msc_appbio/Group15Article6/"
+resultsDirectory="/scratch/grp/msc_appbio/Group15Article6/results/"$USER"/"
+
+sample="$1"
+run=$(awk -F'\t' -v s="$sample" '$1==s {print $5}' "$baseDirectory"raw/samples.tsv)
+innerDist=$(awk -F'\t' -v s="$sample" '$1==s {print $8}' "$baseDirectory"raw/samples.tsv)
+innerSd=$(awk -F'\t' -v s="$sample" '$1==s {print $9}' "$baseDirectory"raw/samples.tsv)
+
+echo "sample $sample  run $run  inner-dist $innerDist  sd $innerSd"
+
+singularity exec --bind "$resultsDirectory","$baseDirectory" \
+  "$baseDirectory"containers/tophat.sif tophat2 \
+  --num-threads 2 \
+  --mate-inner-dist "$innerDist" \
+  --mate-std-dev "$innerSd" \
+  --output-dir "$resultsDirectory"tophat/"$sample" \
+  "$baseDirectory"ref/R64 \
+  "$baseDirectory"raw/"$run"_1.fastq.gz \
+  "$baseDirectory"raw/"$run"_2.fastq.gz
+
+echo "end of the pipeline"
+```
+
+Note there is **no `#SBATCH -J`** line. The job name is supplied per sample at submission instead, so the queue shows which library each job belongs to.
+
+The `echo` on the sample line is worth keeping: every log then opens with which library it processed and which insert size it used, so a mistake in the lookup is visible immediately rather than inferred later.
+
+**The last three arguments are positional and their order is fixed**: the index prefix, then mate 1, then mate 2. `"$baseDirectory"ref/R64` is the prefix we built in the previous section — not a filename, the stem the six `.bt2` files share. TopHat also expects `R64.fa` beside them, which is why we renamed it.
+
+Everything else is left at TopHat's defaults, as discussed: the paper reports no parameters, and the defaults are now documented in `versions.md`.
+
+### Test one sample before submitting eight
+
+```{bash}
+#| eval: false
+mkdir -p $BASE/results/$USER/tophat
+
+sbatch -p msc_appbio --ntasks=2 -J th_test $BASE/scripts/alignTopHat.sh gln3_13_r1
+squeue --me
+```
+
+We start with `gln3_13_r1` because at 1,326,663 pairs it is the smallest library, so it finishes soonest.
+
+Two minutes later, before it has done any real work, checking the first lines of the log:
+
+```{bash}
+#| eval: false
+head -5 $BASE/logs/tophat_39485526.out
+```
+
+**Our result:**
+
+```         
+start of the pipeline
+sample gln3_13_r1  run ERR3450096  inner-dist 292  sd 146
+```
+
+That single line confirms three things at once: the sample sheet is being read, the right row was found, and the measured insert values are reaching TopHat. `ERR3450096` with 292 and 146 matches the sample map exactly.
+
+### Watching it work
+
+The `.err` log narrates TopHat's spliced-alignment strategy, which is worth reading once because it explains why we are using this tool at all:
+
+```         
+Mapping left_kept_reads to genome R64 with Bowtie2
+Mapping left_kept_reads_seg1 to genome R64 with Bowtie2 (1/3)
+Mapping left_kept_reads_seg2 to genome R64 with Bowtie2 (2/3)
+Mapping left_kept_reads_seg3 to genome R64 with Bowtie2 (3/3)
+...
+Searching for junctions via segment mapping
+Retrieving sequences for splices
+Indexing splices
+Building a SMALL index
+Mapping left_kept_reads_seg1 to genome segment_juncs with Bowtie2 (1/3)
+...
+Joining segment hits
+Reporting output tracks
+```
+
+| Stage | What is happening |
+|--------------------|----------------------------------------------------|
+| `Mapping ... to genome R64` | First pass: try to place each whole read on the genome |
+| `..._seg1/2/3` | Reads that failed are cut into three segments and mapped separately. **A read spanning an exon-exon junction cannot align contiguously, but its pieces can** |
+| `Searching for junctions via segment mapping` | Where segments of one read land far apart, the gap between them is a candidate intron |
+| `Retrieving sequences for splices`, `Indexing splices` | TopHat builds a temporary index of those candidate junctions — hence the second "Building a SMALL index" |
+| `Mapping ... to genome segment_juncs` | Re-mapping against that junction index. This is how junction-spanning reads finally get placed |
+| `Joining segment hits` | Stitching the pieces back into whole-read alignments |
+| `Reporting output tracks` | Writing the output files. The last stage |
+
+That cut-and-remap cycle is the whole reason a spliced aligner exists. An ordinary DNA aligner would simply discard every junction-spanning read.
+
+### Two things the prep stage tells us
+
+Before any mapping, TopHat reports what it was handed:
+
+```         
+[2026-12-22 11:42:03] Preparing reads
+     left reads: min. length=35, max. length=76, 3105666 kept reads (7508 discarded)
+    right reads: min. length=35, max. length=76, 3104693 kept reads (8481 discarded)
+```
+
+**The reads are 76 bp, not 75.** The deposit metadata says 75, the files contain 76. It is harmless, but it is a third small discrepancy between what was reported and what was deposited, alongside the rRNA mask and the insert sizes.
+
+**About 0.25% of reads were discarded**, for falling below TopHat's 35 bp minimum. `min. length=35` is not a property of the data, it is the floor TopHat applies. That some reads sit below it means a little quality trimming had already been done before deposit — the authors do not say so, and the read-length range confirms it.
+
+## Timing: quote it per million reads, not per sample
+
+We budgeted an hour per sample and set a 12-hour walltime accordingly. `gln3_13_r1` finished in **about five minutes**.
+
+`gln3_13_r1` at 1.33 M pairs took 5 minutes; `gln3_0_r1` at 3.11 M pairs took 11. Across all **17.5 M pairs** that is roughly **an hour of compute** for the set, which is what it turned out to be — the measured figures for all eight are tabulated in Step 7.
+
+### Submitting the remaining seven
+
+```{bash}
+#| eval: false
+# look at the list before acting on it
+tail -n +2 $BASE/raw/samples.tsv | cut -f1 | grep -v '^gln3_13_r1$'
+
+for s in $(tail -n +2 $BASE/raw/samples.tsv | cut -f1 | grep -v '^gln3_13_r1$'); do
+  sbatch -p msc_appbio --ntasks=2 -J th_$s $BASE/scripts/alignTopHat.sh $s
+done
+
+squeue --me
+```
+
+| Piece | What it does |
+|--------------------|----------------------------------------------------|
+| `tail -n +2` | Drop the header, which would otherwise submit a job called `sample_id` |
+| `cut -f1` | Keep only the sample names |
+| `grep -v '^gln3_13_r1$'` | Remove the one already done. `-v` inverts the match; `^` and `$` anchor it to the whole line so it cannot match a longer name by accident |
+| `$( ... )` | Command substitution — run that pipeline and use its output as the list |
+| `-J th_$s` | A readable job name per sample, so `squeue` is legible |
+| the final `$s` | **The argument.** Inside the script it arrives as `$1` and drives the three lookups |
+
+`$s` appears twice and does two different jobs. The final one is what makes a single script serve eight libraries.
+
+`sbatch` queues a job and returns immediately, so all seven are submitted within a second. This is the "one sample per job, not a loop inside one job" rule from the conventions section: in principle the set then finishes in roughly the time of the slowest single sample rather than the sum of all eight.
+
+### When they queue instead of running
+
+`squeue --me` after submitting showed something we had not planned for:
+
+```         
+JOBID     PARTITION  NAME       ST  TIME  NODELIST(REASON)
+39485791  msc_appbi  th_wt_13   PD  0:00  (QOSMaxMemoryPerUser)
+39485790  msc_appbi  th_wt_13   PD  0:00  (QOSMaxMemoryPerUser)
+39485789  msc_appbi  th_wt_0_   PD  0:00  (QOSMaxMemoryPerUser)
+39485788  msc_appbi  th_wt_0_   PD  0:00  (QOSMaxMemoryPerUser)
+39485787  msc_appbi  th_gln3_   PD  0:00  (QOSMaxMemoryPerUser)
+39485786  msc_appbi  th_gln3_   PD  0:00  (QOSMaxMemoryPerUser)
+39485785  msc_appbi  th_gln3_   R   4:44  arc-hpc-comp258
+```
+
+`PD` is **pending**, `R` is **running**, and the bracketed text is *why*. This is not an error — the jobs are queued and will run. But only one at a time.
+
+`QOSMaxMemoryPerUser` is a quality-of-service cap: the total memory one user may hold across all running jobs at once. We requested `--mem=16G` per job, so eight of them ask for 128 GB together, which is over the allowance. Slurm therefore starts one, and releases the next as memory frees up.
+
+**16 GB was a guess, and a bad one.** Nothing in TopHat on a 12 Mb genome needs it.
+
+## Step 7 — Check the alignment
+
+### What TopHat produced
+
+```{bash}
+#| eval: false
+ls -lh $BASE/results/$USER/tophat/gln3_13_r1/
+```
+
+**Our result:**
+
+```         
+174M  accepted_hits.bam
+ 561  align_summary.txt
+ 44K  deletions.bed
+ 15K  insertions.bed
+ 25K  junctions.bed
+  18  logs/
+ 180  prep_reads.info
+6.1M  unmapped.bam
+```
+
+| File | What it is | Do we use it? |
+|--------------------|--------------------|--------------------------------|
+| `accepted_hits.bam` | **The alignments.** Every read TopHat placed, with its genomic coordinates, orientation and mapping quality. Compressed binary, not readable with `cat` | **Yes** — this is the input to every later step |
+| `align_summary.txt` | The mapping statistics, in plain text | **Yes** — the numbers go in the methods |
+| `unmapped.bam` | Reads TopHat could not place anywhere | Only if something looks wrong |
+| `junctions.bed` | Every splice junction TopHat found, with how many reads support it | Not required, but good evidence the spliced alignment worked |
+| `insertions.bed`, `deletions.bed` | Small insertions and deletions relative to the reference | No |
+| `prep_reads.info` | A short note on how the input was prepared | No |
+| `logs/` | TopHat's own internal logs, one file per sub-step | Only when debugging |
+
+**BAM** stands for Binary Alignment Map — the compressed form of SAM, which is the standard text format for alignments. It is binary because a text version of 174 MB of alignments would be several times larger and far slower to read. To look inside, you ask samtools rather than opening it.
+
+The `.bed` files are plain text, three or more columns, each line a genomic interval. `junctions.bed` is the interesting one: every line is a place where TopHat believes an intron sits, which is the output of that segment-mapping cycle in the log.
+
+### The alignment summary of one sample
+
+```{bash}
+#| eval: false
+cat $BASE/results/$USER/tophat/gln3_13_r1/align_summary.txt
+```
+
+**Our result:**
+
+```         
+Left reads:
+          Input     :   1326663
+           Mapped   :   1280414 (96.5% of input)
+            of these:   1182937 (92.4%) have multiple alignments (796 have >20)
+Right reads:
+          Input     :   1326663
+           Mapped   :   1253016 (94.4% of input)
+            of these:   1157265 (92.4%) have multiple alignments (796 have >20)
+95.5% overall read mapping rate.
+
+Aligned pairs:   1237426
+     of these:   1142943 (92.4%) have multiple alignments
+                     684 ( 0.1%) are discordant alignments
+93.2% concordant pair alignment rate.
+```
+
+Reading it line by line:
+
+- **`Input: 1326663`** for both mates. This matches the read count we recorded during verification, so the whole file was processed and nothing was lost on the way in.
+- **`Mapped: 96.5%` and `94.4%`** — the proportion of each mate placed somewhere on the genome. Mate 2 slightly lower is expected: it carries poorer base qualities, as the FASTQ file sizes already suggested.
+- **`95.5% overall read mapping rate`** — the headline figure.
+- **`Aligned pairs: 1237426`** — pairs where *both* mates were placed.
+- **`0.1% are discordant`** — pairs placed at an implausible distance or orientation.
+- **`93.2% concordant pair alignment rate`** — the proportion of input pairs placed sensibly together.
+
+::: callout-tip
+## The concordant rate validates the insert-size decision
+
+93.2% means TopHat placed almost every pair at a distance and orientation consistent with what we told it: 292 bp with a standard deviation of 146. Only 0.1% came out discordant.
+
+This is the number that would have been dramatically different if the insert-size values had been wrong. Had we used TopHat's default of 50 ± 20 — telling the aligner to expect mates about 50 bases apart when they are really nearly 300 — far more pairs would have been judged implausible.
+
+So the decision recorded earlier, to use the measured values from the SDRF rather than the defaults, is now supported by evidence rather than only by reasoning. It is also a point worth noticing in the discussion when we write the report: the information needed to set this parameter correctly was in the data deposit, and the paper that would have told a reader to use it says nothing.
+:::
+
+## A note on "multiple alignments"
+
+The line that says some reads **have multiple alignments** means TopHat found more than one place on the genome where that read fits equally well, and could not decide between them.
+
+This is not an error and not contamination. It happens whenever a stretch of sequence occurs more than once in the genome — in repeated genes, in gene families whose members are near-identical, and above all in tandem repeats, where the same unit is copied head-to-tail dozens of times. A read drawn from such a region genuinely belongs to several locations and there is no information in it to say which.
+
+### All eight libraries
+
+With every job finished, one line each:
+
+```{bash}
+#| eval: false
+grep "overall read mapping rate" $BASE/results/$USER/tophat/*/align_summary.txt
+```
+
+Collecting the four headline numbers for each gives the table below. `Mapped` is the proportion of reads placed anywhere; `Concordant` is the proportion of **pairs** placed sensibly together; `Multi` is the proportion of mapped reads that fitted more than one place.
+
+| Sample | Read pairs | Mapped | Concordant | Multi | BAM |
+|------------|------------|------------|------------|------------|------------|
+| `gln3_0_r1` | 3,113,174 | 95.5% | 92.5% | **71.3%** | 385 M |
+| `gln3_0_r2` | 2,134,062 | 95.9% | 93.3% | 85.5% | 282 M |
+| `gln3_13_r1` | 1,326,663 | 95.5% | 93.2% | **92.4%** | 174 M |
+| `gln3_13_r2` | 3,719,279 | 96.1% | 93.5% | 79.4% | 477 M |
+| `wt_0_r1` | 1,408,529 | **93.3%** | **90.5%** | 82.0% | 184 M |
+| `wt_0_r2` | 2,485,218 | 96.0% | 93.0% | 73.7% | 310 M |
+| `wt_13_r1` | 1,709,278 | 95.5% | 92.6% | 85.1% | 226 M |
+| `wt_13_r2` | 1,588,749 | 94.7% | 91.6% | 78.9% | 207 M |
+| **All eight** | **17,484,952** | **95.3% mean** | **92.5% mean** | 71–92% | **2.2 GB** |
+
+### What the table tells us
+
+**Every library passed.** The lowest overall mapping rate is 93.3% and the lowest concordant-pair rate is 90.5%. Nothing has to be excluded, and no sample needs re-running. In practical terms: **the data are good, and we can proceed.**
+
+A failure at this stage would have looked obviously different — for example, 40% or 5% — and would have meant one of three things: the wrong genome, a corrupted download, or the libraries not being what the deposit says they are. None of that happened.
+
+**Mapping rates agree closely; multi-alignment rates do not.** This is the single most informative thing in the table, and it is easy to miss:
+
+|                  | lowest | highest | spread          |
+|------------------|--------|---------|-----------------|
+| Overall mapped   | 93.3%  | 96.1%   | **2.8 points**  |
+| Concordant pairs | 90.5%  | 93.5%   | **3.0 points**  |
+| Multi-aligned    | 71.3%  | 92.4%   | **21.1 points** |
+
+: Two of these measures are nearly constant across libraries and the third varies by twenty-one points. That contrast is a clue, and the next subsection follows it.
+
+**The first mate always maps better than the second.** In all eight libraries, without exception:
+
+|                        | first mate (`_1`) | second mate (`_2`) | gap            |
+|------------------------|-------------------|--------------------|----------------|
+| range across the eight | 94.8–97.3%        | 91.8–94.8%         | 2.1–3.3 points |
+
+In paired-end sequencing the two ends of each fragment are read one after the other, and the chemistry degrades slightly as the run proceeds, so the second read carries more sequencing errors. More errors means a few more reads that no longer match the genome well enough to be placed.
+
+A gap of two to three points is normal and nothing to act on. It is worth recording because it is **systematic** — present in every library, always in the same direction, always about the same size. A result that appears in all eight samples is telling us something about the method; one that appears in a single sample is telling us something about that sample, so nothing to worry about.
+
+**`wt_0_r1` is the weakest library**, and consistently so: lowest overall rate (93.3%), lowest concordant rate (90.5%), and the lowest second-mate rate of the set (91.8%). It is still a perfectly usable library — these are small differences — but it is the one to look at first if anything odd shows up in the differential expression later, and it is the one to check against the FastQC report.
+
+**Discordant pairs are negligible everywhere**, between 0.1% and 0.5%. A discordant pair is one where both mates were placed but at an implausible distance or facing the wrong way. Fewer than one pair in two hundred is as close to zero as this ever gets, and it is further evidence that the insert sizes we supplied were right.
+
+**The alignments occupy 2.2 GB**, plus 95 MB of unmapped reads. Worth noting now rather than later, because the next stage sorts and de-duplicates each BAM, which writes a second copy of every file.
+
+### Timing, confirmed across all eight
+
+The per-million figure from Step 6 held up. Taking each sample's run time from the gap between `prep_reads.info` and its last written file:
+
+| Sample       | Read pairs | Elapsed | min per million |
+|--------------|------------|---------|-----------------|
+| `gln3_13_r1` | 1.33 M     | 5 min   | 3.8             |
+| `wt_0_r1`    | 1.41 M     | 5 min   | 3.6             |
+| `wt_13_r2`   | 1.59 M     | 5 min   | 3.2             |
+| `wt_13_r1`   | 1.71 M     | 6 min   | 3.5             |
+| `gln3_0_r2`  | 2.13 M     | 8 min   | 3.8             |
+| `wt_0_r2`    | 2.49 M     | 9 min   | 3.6             |
+| `gln3_0_r1`  | 3.11 M     | 11 min  | 3.5             |
+| `gln3_13_r2` | 3.72 M     | 13 min  | 3.5             |
+
+**Between 3.2 and 3.8 minutes per million read pairs**, across a 2.8-fold range of library sizes. Total compute was 62 minutes; wall clock from first submission to last file was 73 minutes, the difference being queue waiting.
+
+Because of the memory cap described in Step 6, these ran one after another rather than side by side. The whole set would have taken about fifteen minutes with a sensible `--mem` request. That is the cost of the careless 16 GB, measured.
+
+### The multi-mapping question, revisited
+
+Step 6 flagged 92.4% multi-aligned reads in the first sample as unexpectedly high for yeast, with two candidate explanations. **The full set now distinguishes between them.**
+
+The two candidates were:
+
+1.  **Ribosomal RNA.** The rDNA locus on chromosome XII is a tandem repeat — the same unit copied roughly a hundred times — so every rRNA read multi-maps by construction. How much rRNA a library contains depends on how well it was depleted during preparation, which varies from sample to sample.
+2.  **A TopHat counting artefact.** TopHat maps against the genome and then against a junction index it builds itself, so a read might be counted twice at what is effectively one locus.
+
+Here is the discriminating logic. **A software artefact would be constant.** If TopHat were double-counting by construction, it would double-count in every library to much the same degree, because every library goes through identical code. What we observe instead is 71.3% in one library and 92.4% in another — a twenty-one-point spread, while the mapping rates that reflect data quality stay within three points of each other. **Something that varies that much between libraries is suggesting a property of the libraries, not of the software.** That points firmly at explanation 1.
+
+**Either way this blocks nothing**, because the remedy is the same mask we were going to build regardless. But it has stopped being a loose end and become a result:
+
+- It is independent support for the instruction we found in the deposit metadata and not in the paper — that rRNA, tRNA and ncRNA were excluded from quantification. If the libraries carry this much rRNA, excluding it is not an optional refinement; it is necessary, and quantifying without the mask would give visibly different numbers.
+- It explains *why* the authors did it, which the paper never says.
+- It is a concrete illustration for the report of what reproducing a study actually involves: a parameter omitted from the methods, recovered from the deposit, and then independently confirmed by our own alignment statistics.
+
+### What to record
+
+Three things should go into the methods section, and they are all in the table above: the per-sample read counts, the overall mapping rates, and the concordant-pair rates. Together they are the evidence that the alignment stage ran as intended on all eight libraries.
+
+## Next section
+
+With eight BAM files and their alignment rates, the next stage is sorting and duplicate removal with Picard, then quantification with Cufflinks — where the rRNA mask built from the annotation finally gets used.
+
+Next steps starts from `accepted_hits.bam`.
