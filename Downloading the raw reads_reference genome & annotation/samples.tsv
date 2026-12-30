@@ -1,0 +1,9 @@
+sample_id	strain	isobutanol	replicate	run	fastq_1	fastq_2	inner_dist	inner_sd
+gln3_0_r1	gln3	0	1	ERR3450094	ERR3450094_1.fastq.gz	ERR3450094_2.fastq.gz	366	152
+gln3_0_r2	gln3	0	2	ERR3450095	ERR3450095_1.fastq.gz	ERR3450095_2.fastq.gz	292	139
+gln3_13_r1	gln3	1.3	1	ERR3450096	ERR3450096_1.fastq.gz	ERR3450096_2.fastq.gz	292	146
+gln3_13_r2	gln3	1.3	2	ERR3450097	ERR3450097_1.fastq.gz	ERR3450097_2.fastq.gz	314	140
+wt_0_r1	WT	0	1	ERR3450098	ERR3450098_1.fastq.gz	ERR3450098_2.fastq.gz	336	131
+wt_0_r2	WT	0	2	ERR3450099	ERR3450099_1.fastq.gz	ERR3450099_2.fastq.gz	323	141
+wt_13_r1	WT	1.3	1	ERR3450100	ERR3450100_1.fastq.gz	ERR3450100_2.fastq.gz	344	150
+wt_13_r2	WT	1.3	2	ERR3450101	ERR3450101_1.fastq.gz	ERR3450101_2.fastq.gz	405	191
